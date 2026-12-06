@@ -1,0 +1,20 @@
+[package]
+name = "rustorb-dds-rmw"
+description = "The core of rmw_rustorb, the ROS 2 middleware interface on rustorb-dds"
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/rustorb/rmw_rustorb"
+publish = false
+
+[lib]
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+# The released crates once the work of rustorb/rustorb-dds#157 is in a release.
+rustorb-dds = { git = "https://github.com/rustorb/rustorb-dds", branch = "main" }
+rustorb-dds-ros2 = { git = "https://github.com/rustorb/rustorb-dds", branch = "main" }
+
+[profile.release]
+panic = "abort"

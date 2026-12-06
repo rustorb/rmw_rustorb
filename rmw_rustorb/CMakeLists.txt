@@ -1,0 +1,82 @@
+cmake_minimum_required(VERSION 3.16)
+project(rmw_rustorb LANGUAGES C CXX)
+
+if(NOT CMAKE_CXX_STANDARD)
+  set(CMAKE_CXX_STANDARD 17)
+  set(CMAKE_CXX_STANDARD_REQUIRED ON)
+endif()
+if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+  add_compile_options(-Wall -Wextra -Wpedantic)
+endif()
+
+find_package(ament_cmake REQUIRED)
+find_package(rmw REQUIRED)
+find_package(rosidl_typesupport_introspection_c REQUIRED)
+find_package(rosidl_typesupport_introspection_cpp REQUIRED)
+
+# The core, in Rust (core/): a static library built by cargo, whose
+# functions (rrmw_*) the rmw functions call.
+find_program(CARGO cargo REQUIRED)
+set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core")
+set(CORE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
+set(CORE_LIB "${CORE_TARGET_DIR}/release/librustorb_dds_rmw.a")
+file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS "${CORE_DIR}/src/*.rs")
+add_custom_command(
+  OUTPUT "${CORE_LIB}"
+  COMMAND "${CARGO}" build --release --locked
+    --manifest-path "${CORE_DIR}/Cargo.toml"
+    --target-dir "${CORE_TARGET_DIR}"
+  DEPENDS ${CORE_SOURCES} "${CORE_DIR}/Cargo.toml" "${CORE_DIR}/Cargo.lock"
+  COMMENT "cargo build: rustorb-dds-rmw"
+  VERBATIM
+)
+add_custom_target(rustorb_dds_rmw_build DEPENDS "${CORE_LIB}")
+add_library(rustorb_dds_rmw STATIC IMPORTED GLOBAL)
+set_target_properties(rustorb_dds_rmw PROPERTIES IMPORTED_LOCATION "${CORE_LIB}")
+add_dependencies(rustorb_dds_rmw rustorb_dds_rmw_build)
+
+add_library(${PROJECT_NAME} SHARED
+  src/identifier.cpp
+)
+target_include_directories(${PROJECT_NAME} PRIVATE src)
+target_link_libraries(${PROJECT_NAME} PUBLIC
+  rmw::rmw
+)
+find_package(Threads REQUIRED)
+target_link_libraries(${PROJECT_NAME} PRIVATE
+  rosidl_typesupport_introspection_c::rosidl_typesupport_introspection_c
+  rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
+  rustorb_dds_rmw
+  Threads::Threads
+  ${CMAKE_DL_LIBS}
+  m
+)
+
+configure_rmw_library(${PROJECT_NAME})
+# Only the rmw functions are exported: not the functions of the core.
+if(UNIX AND NOT APPLE)
+  target_link_options(${PROJECT_NAME} PRIVATE "-Wl,--exclude-libs,ALL")
+endif()
+
+register_rmw_implementation(
+  "c:rosidl_typesupport_introspection_c"
+  "cpp:rosidl_typesupport_introspection_cpp"
+)
+
+install(
+  TARGETS ${PROJECT_NAME}
+  EXPORT ${PROJECT_NAME}
+  ARCHIVE DESTINATION lib
+  LIBRARY DESTINATION lib
+  RUNTIME DESTINATION bin
+)
+ament_export_targets(${PROJECT_NAME})
+ament_export_dependencies(rmw)
+
+if(BUILD_TESTING)
+  find_package(ament_cmake_gtest REQUIRED)
+  ament_add_gtest(test_identifier test/test_identifier.cpp)
+  target_link_libraries(test_identifier ${PROJECT_NAME})
+endif()
+
+ament_package()
