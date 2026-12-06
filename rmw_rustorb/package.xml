@@ -11,11 +11,15 @@
 
   <buildtool_depend>ament_cmake</buildtool_depend>
 
+  <depend>rcutils</depend>
   <depend>rmw</depend>
+  <depend>rosidl_runtime_c</depend>
   <depend>rosidl_typesupport_introspection_c</depend>
   <depend>rosidl_typesupport_introspection_cpp</depend>
 
   <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>rosidl_typesupport_cpp</test_depend>
+  <test_depend>test_msgs</test_depend>
 
   <member_of_group>rmw_implementation_packages</member_of_group>
 

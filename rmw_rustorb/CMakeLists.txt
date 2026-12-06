@@ -10,7 +10,9 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(rcutils REQUIRED)
 find_package(rmw REQUIRED)
+find_package(rosidl_runtime_c REQUIRED)
 find_package(rosidl_typesupport_introspection_c REQUIRED)
 find_package(rosidl_typesupport_introspection_cpp REQUIRED)
 
@@ -37,6 +39,8 @@ add_dependencies(rustorb_dds_rmw rustorb_dds_rmw_build)
 
 add_library(${PROJECT_NAME} SHARED
   src/identifier.cpp
+  src/serialize.cpp
+  src/typesupport.cpp
 )
 target_include_directories(${PROJECT_NAME} PRIVATE src)
 target_link_libraries(${PROJECT_NAME} PUBLIC
@@ -44,6 +48,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
 )
 find_package(Threads REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE
+  rcutils::rcutils
+  rosidl_runtime_c::rosidl_runtime_c
   rosidl_typesupport_introspection_c::rosidl_typesupport_introspection_c
   rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
   rustorb_dds_rmw
@@ -77,6 +83,17 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_identifier test/test_identifier.cpp)
   target_link_libraries(test_identifier ${PROJECT_NAME})
+
+  find_package(rosidl_typesupport_cpp REQUIRED)
+  find_package(test_msgs REQUIRED)
+  ament_add_gtest(test_serialize test/test_serialize.cpp)
+  target_link_libraries(test_serialize
+    ${PROJECT_NAME}
+    rcutils::rcutils
+    rosidl_typesupport_cpp::rosidl_typesupport_cpp
+    ${test_msgs_TARGETS}
+    ${CMAKE_DL_LIBS}
+  )
 endif()
 
 ament_package()

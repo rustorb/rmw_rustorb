@@ -6,6 +6,9 @@
 
 use std::ffi::{CStr, c_char};
 
+pub mod ffi;
+pub mod types;
+
 // The DDS under the rmw functions. Nothing of them is used yet.
 use rustorb_dds as _;
 use rustorb_dds_ros2 as _;
