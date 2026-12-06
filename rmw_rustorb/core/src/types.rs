@@ -14,6 +14,7 @@
 //! The CDR is what ROS 2 sends: XCDR1 plain CDR (DDS-XTypes 1.3, 7.4.1 and
 //! 7.4.3.4), the members in order, after the encapsulation header.
 
+use std::collections::BTreeMap;
 use std::ffi::{CStr, c_char, c_void};
 use std::sync::Arc;
 
@@ -124,6 +125,10 @@ pub struct TypeDesc {
     pub members: *const MemberDesc,
     /// The strings of the language.
     pub ops: *const StringOps,
+    /// The version of the type hash (RIHS: 1), or 0 for none.
+    pub hash_version: u8,
+    /// The type hash.
+    pub hash: [u8; 32],
 }
 
 /// Why a message could not be converted, or a type not taken.
@@ -179,6 +184,7 @@ pub struct MessageType {
     size_of: usize,
     ops: StringOps,
     members: Vec<Member>,
+    hash: Option<(u8, [u8; 32])>,
 }
 
 // The pointers kept are to functions and to nothing else.
@@ -309,6 +315,7 @@ impl MessageType {
             size_of: d.size_of,
             ops,
             members,
+            hash: (d.hash_version != 0).then_some((d.hash_version, d.hash)),
         }))
     }
 
@@ -320,6 +327,72 @@ impl MessageType {
     /// The size of a message in memory.
     pub fn size_of(&self) -> usize {
         self.size_of
+    }
+
+    /// `msg`, `srv` or `action`.
+    pub fn interface(&self) -> &str {
+        &self.interface
+    }
+
+    /// The type hash the type support gives: its version and its value.
+    pub fn hash(&self) -> Option<(u8, [u8; 32])> {
+        self.hash
+    }
+
+    /// The definition of the type and of those it uses, each as the text
+    /// of a `.msg` file under its name (`pkg/msg/Name`): what the DDS
+    /// type is made from. Constants and default values are not in it:
+    /// they are not part of the DDS type.
+    pub fn definitions(&self, out: &mut BTreeMap<String, String>) {
+        let name = self.ros_name();
+        if out.contains_key(&name) {
+            return;
+        }
+        let mut text = String::new();
+        for m in &self.members {
+            let base = match m.kind {
+                kind::FLOAT => "float32".to_string(),
+                kind::DOUBLE => "float64".to_string(),
+                // The two that only an .idl file gives are written as
+                // the nearest a .msg file has.
+                kind::CHAR => "char".to_string(),
+                kind::WCHAR => "uint16".to_string(),
+                kind::BOOLEAN => "bool".to_string(),
+                kind::OCTET => "byte".to_string(),
+                kind::UINT8 => "uint8".to_string(),
+                kind::INT8 => "int8".to_string(),
+                kind::UINT16 => "uint16".to_string(),
+                kind::INT16 => "int16".to_string(),
+                kind::UINT32 => "uint32".to_string(),
+                kind::INT32 => "int32".to_string(),
+                kind::UINT64 => "uint64".to_string(),
+                kind::INT64 => "int64".to_string(),
+                kind::STRING | kind::WSTRING => {
+                    let s = if m.kind == kind::STRING {
+                        "string"
+                    } else {
+                        "wstring"
+                    };
+                    match m.string_bound {
+                        0 => s.to_string(),
+                        n => format!("{s}<={n}"),
+                    }
+                }
+                _ => {
+                    let nested = m.nested.as_ref().expect("made in from_desc");
+                    nested.definitions(out);
+                    nested.ros_name()
+                }
+            };
+            let many = match m.container {
+                container::ARRAY => format!("[{}]", m.array_size),
+                container::SEQUENCE => "[]".to_string(),
+                container::BOUNDED_SEQUENCE => format!("[<={}]", m.array_size),
+                _ => String::new(),
+            };
+            text.push_str(&format!("{base}{many} {}\n", m.name));
+        }
+        out.insert(name, text);
     }
 
     /// The message at `message` as a serialized payload: the
@@ -676,7 +749,7 @@ fn read_wstring(dec: &mut Decoder<'_>) -> Result<Vec<u16>> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
 
@@ -685,14 +758,14 @@ mod tests {
 
     #[repr(C)]
     #[derive(Debug, Default, Clone, PartialEq)]
-    struct Inner {
+    pub(crate) struct Inner {
         a: u8,
         b: u32,
     }
 
     #[repr(C)]
     #[derive(Debug, Default, Clone, PartialEq)]
-    struct Outer {
+    pub(crate) struct Outer {
         flag: bool,
         x: i16,
         d: f64,
@@ -802,6 +875,8 @@ mod tests {
             member_count: members.len() as u32,
             members: members.as_ptr(),
             ops: &OPS,
+            hash_version: 0,
+            hash: [0; 32],
         }
     }
 
@@ -847,11 +922,11 @@ mod tests {
         f(&type_desc(c"Outer", size_of::<Outer>(), &members))
     }
 
-    fn outer_type() -> Arc<MessageType> {
+    pub(crate) fn outer_type() -> Arc<MessageType> {
         with_outer(|_| {}, |d| unsafe { MessageType::from_desc(d) }).unwrap()
     }
 
-    fn sample() -> Outer {
+    pub(crate) fn sample() -> Outer {
         Outer {
             flag: true,
             x: -2,

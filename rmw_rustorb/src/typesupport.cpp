@@ -5,6 +5,7 @@
 
 #include "typesupport.hpp"
 
+#include <cstring>
 #include <deque>
 #include <mutex>
 #include <string>
@@ -14,6 +15,7 @@
 #include "rcutils/error_handling.h"
 #include "rmw/error_handling.h"
 #include "rosidl_runtime_c/string.h"
+#include "rosidl_runtime_c/type_hash.h"
 #include "rosidl_runtime_c/string_functions.h"
 #include "rosidl_runtime_c/u16string.h"
 #include "rosidl_runtime_c/u16string_functions.h"
@@ -225,6 +227,17 @@ const rrmw_type * message_type(const rosidl_message_type_support_t * type_suppor
       RMW_SET_ERROR_MSG("a member of the type has no introspection type support");
       return nullptr;
     }
+    // The hash of the type, which goes with its publishers and
+    // subscriptions on the network.
+    rrmw_type_desc top = *desc;
+    const rosidl_type_hash_t * hash =
+      type_support->get_type_hash_func ? type_support->get_type_hash_func(type_support) :
+      nullptr;
+    if (hash && hash->version != 0) {
+      top.hash_version = hash->version;
+      std::memcpy(top.hash, hash->value, sizeof(top.hash));
+    }
+    desc = &top;
     const rrmw_type * type = rrmw_type_new(desc);
     if (!type) {
       RMW_SET_ERROR_MSG(rrmw_last_error());

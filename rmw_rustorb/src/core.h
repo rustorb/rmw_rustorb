@@ -79,6 +79,9 @@ typedef struct rrmw_type_desc
   uint32_t member_count;
   const rrmw_member_desc * members;
   const rrmw_string_ops * ops;
+  /// The version of the type hash (RIHS: 1), or 0 for none.
+  uint8_t hash_version;
+  uint8_t hash[32];
 } rrmw_type_desc;
 
 /// A message type the core has taken in.
@@ -99,6 +102,106 @@ bool rrmw_serialize(
 /// Reads a payload into an initialized message.
 bool rrmw_deserialize(
   const rrmw_type * type, const uint8_t * data, size_t len, void * message);
+
+// ---- Contexts, nodes, publishers, subscriptions, waiting
+// (core/src/entities.rs) ----
+//
+// The functions that make something return NULL when they cannot
+// (rrmw_last_error says why).
+
+typedef struct rrmw_context rrmw_context;
+typedef struct rrmw_node rrmw_node;
+typedef struct rrmw_publisher rrmw_publisher;
+typedef struct rrmw_subscription rrmw_subscription;
+typedef struct rrmw_guard rrmw_guard;
+typedef struct rrmw_wait_set rrmw_wait_set;
+
+/// "Without end", for the durations in nanoseconds.
+#define RRMW_INFINITE UINT64_MAX
+
+/// The QoS of a publisher or subscription, each policy decided.
+typedef struct rrmw_qos
+{
+  bool reliable;
+  bool transient_local;
+  bool keep_all;
+  bool manual_liveliness;
+  size_t depth;
+  uint64_t deadline_ns;
+  uint64_t lifespan_ns;
+  uint64_t lease_ns;
+} rrmw_qos;
+
+/// What is known of a message taken. The times are in nanoseconds since
+/// the epoch.
+typedef struct rrmw_message_info
+{
+  int64_t source_timestamp;
+  int64_t received_timestamp;
+  uint64_t sequence_number;
+  uint8_t publisher_gid[16];
+} rrmw_message_info;
+
+/// A participant in a DDS domain, of an enclave (NULL: "/").
+const rrmw_context * rrmw_context_new(uint32_t domain_id, const char * enclave);
+void rrmw_context_free(const rrmw_context * context);
+/// The guard condition triggered when the graph may have changed. It
+/// lives as long as the context.
+const rrmw_guard * rrmw_context_graph_guard(const rrmw_context * context);
+
+rrmw_node * rrmw_node_new(
+  const rrmw_context * context, const char * name, const char * namespace_);
+void rrmw_node_free(rrmw_node * node);
+
+rrmw_publisher * rrmw_publisher_new(
+  const rrmw_node * node, const rrmw_type * type, const char * dds_topic,
+  const rrmw_qos * qos);
+void rrmw_publisher_free(rrmw_publisher * publisher);
+void rrmw_publisher_gid(const rrmw_publisher * publisher, uint8_t * gid);
+bool rrmw_publish(const rrmw_publisher * publisher, const void * message);
+bool rrmw_publish_serialized(
+  const rrmw_publisher * publisher, const uint8_t * data, size_t len);
+size_t rrmw_publisher_matched(const rrmw_publisher * publisher);
+/// 1: all acknowledged; 0: the time passed first; -1: an error.
+int32_t rrmw_publisher_wait_for_all_acked(
+  const rrmw_publisher * publisher, uint64_t timeout_ns);
+bool rrmw_publisher_assert_liveliness(const rrmw_publisher * publisher);
+
+rrmw_subscription * rrmw_subscription_new(
+  const rrmw_node * node, const rrmw_type * type, const char * dds_topic,
+  const rrmw_qos * qos, bool ignore_local_publications);
+void rrmw_subscription_free(rrmw_subscription * subscription);
+/// 1: a message was taken (info, when not NULL, is filled); 0: there is
+/// none; -1: an error.
+int32_t rrmw_take(
+  const rrmw_subscription * subscription, void * message, rrmw_message_info * info);
+/// The same for the message as it came; reserve as for rrmw_serialize.
+int32_t rrmw_take_serialized(
+  const rrmw_subscription * subscription,
+  void * context, uint8_t * (*reserve)(void * context, size_t len),
+  rrmw_message_info * info);
+size_t rrmw_subscription_matched(const rrmw_subscription * subscription);
+/// Sets, or with NULL removes, the function called from a thread of the
+/// middleware when messages arrive.
+void rrmw_subscription_set_callback(
+  const rrmw_subscription * subscription,
+  void (* callback)(const void * user_data, size_t count), const void * user_data);
+
+rrmw_guard * rrmw_guard_new(void);
+void rrmw_guard_free(rrmw_guard * guard);
+void rrmw_guard_trigger(const rrmw_guard * guard);
+
+rrmw_wait_set * rrmw_wait_set_new(void);
+void rrmw_wait_set_free(rrmw_wait_set * wait_set);
+/// Waits until a subscription has a message or a guard condition is
+/// triggered, at most timeout_ns. On return the entries that are not
+/// ready are NULL, and the guard conditions left are not triggered any
+/// more. 1: something is ready; 0: nothing; -1: an error.
+int32_t rrmw_wait(
+  const rrmw_wait_set * wait_set,
+  const rrmw_subscription ** subscriptions, size_t subscription_count,
+  const rrmw_guard ** guards, size_t guard_count,
+  uint64_t timeout_ns);
 
 #ifdef __cplusplus
 }

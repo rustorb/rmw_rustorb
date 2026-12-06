@@ -4,14 +4,13 @@
 #include "rmw/rmw.h"
 #include "rmw/serialized_message.h"
 
-#include "core.h"
+#include "common.hpp"
 #include "typesupport.hpp"
 
-namespace
+namespace rmw_rustorb
 {
 
-// Makes room for the payload in a serialized message.
-uint8_t * reserve(void * context, size_t len)
+uint8_t * reserve_serialized(void * context, size_t len)
 {
   auto message = static_cast<rmw_serialized_message_t *>(context);
   if (message->buffer_capacity < len) {
@@ -23,7 +22,7 @@ uint8_t * reserve(void * context, size_t len)
   return message->buffer;
 }
 
-}  // namespace
+}  // namespace rmw_rustorb
 
 extern "C"
 {
@@ -41,7 +40,8 @@ rmw_serialize(
   if (!type) {
     return RMW_RET_ERROR;
   }
-  if (!rrmw_serialize(type, ros_message, serialized_message, reserve)) {
+  if (!rrmw_serialize(
+      type, ros_message, serialized_message, rmw_rustorb::reserve_serialized)) {
     // A failed resize has set its own error.
     if (!rmw_error_is_set()) {
       RMW_SET_ERROR_MSG(rrmw_last_error());

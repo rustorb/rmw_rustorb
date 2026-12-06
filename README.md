@@ -3,11 +3,26 @@
 The ROS 2 middleware interface (rmw) implemented with
 [rustorb-dds](https://github.com/rustorb/rustorb-dds), a DDS written in Rust.
 
-**Status: just started.** The package builds and is found by ROS 2, and
-messages are converted to and from CDR (`rmw_serialize`, `rmw_deserialize`),
-but there are no nodes, publishers or subscriptions yet: no node can run
-with it. The plan and the progress are in
+**Status: publishers and subscriptions work; the rest is to come.** A
+talker and a listener written with rclcpp exchange messages with
+rmw_rustorb on both sides, and with rmw_fastrtps_cpp on either side. There
+are no services or clients yet, so a node must be made without them (no
+parameter services, no type description service), and the `ros2` command
+line tools, which make nodes with services, do not run with it yet. The
+plan and the progress are in
 [rustorb/rustorb-dds#157](https://github.com/rustorb/rustorb-dds/issues/157).
+
+| | |
+| --- | --- |
+| Init, contexts, nodes | yes (security options, discovery range and static peers are not applied yet) |
+| Publishers, subscriptions | yes: messages and serialized messages, QoS (reliability, durability, history, deadline, lifespan, liveliness) |
+| Wait sets, guard conditions | yes; the callback for new messages too |
+| Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
+| Graph (`rmw_get_node_names`, `rmw_count_publishers`, ...) | not yet (the nodes and endpoints are announced, and seen by other implementations) |
+| Services, clients | not yet |
+| Events (QoS events, matched) | not yet |
+| Content filters | no: every message is given, and rcl is told |
+| Loaned messages, network flow endpoints, dynamic messages | no |
 
 ## Layout
 
@@ -38,6 +53,17 @@ git clone https://github.com/rustorb/rmw_rustorb src/rmw_rustorb
 source /opt/ros/jazzy/setup.bash
 colcon build
 colcon test   # needs test_msgs (ros-jazzy-test-msgs)
+```
+
+A node without services, with rclcpp:
+
+```cpp
+auto node = std::make_shared<rclcpp::Node>(
+  "talker",
+  rclcpp::NodeOptions()
+  .start_parameter_services(false)
+  .start_parameter_event_publisher(false)
+  .parameter_overrides({{"start_type_description_service", false}}));
 source install/setup.bash
 export RMW_IMPLEMENTATION=rmw_rustorb
 ```

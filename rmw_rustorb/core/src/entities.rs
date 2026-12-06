@@ -1,0 +1,724 @@
+//! What the rmw functions make: a context (a DDS participant), nodes,
+//! publishers, subscriptions, guard conditions and wait sets.
+//!
+//! The messages of a topic are serialized here ([`crate::types`]) and
+//! written to DDS as they are (raw topics of rustorb-dds); the DDS type
+//! of a topic, which other participants match on, is made from the
+//! definition of the message type.
+
+use std::collections::{BTreeMap, HashMap};
+use std::ffi::c_void;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use rustorb_dds::{
+    DataReader, DataReaderQos, DataWriter, DataWriterQos, DurabilityKind, GuardCondition,
+    GuidPrefix, History, Liveliness, LivelinessKind, ParticipantConfig, Publisher, RawSample,
+    ReadCondition, Reliability, StateFilter, Subscriber, Time, WaitSet,
+};
+use rustorb_dds_ros2::node::Registration;
+use rustorb_dds_ros2::{QosProfile, RosParticipant, TypeHash, TypeLibrary, UserData};
+
+use crate::types::{Error, MessageType};
+
+type Result<T> = std::result::Result<T, Error>;
+
+fn error<T>(what: impl std::fmt::Display) -> Result<T> {
+    Err(Error(what.to_string()))
+}
+
+impl From<rustorb_dds::Error> for Error {
+    fn from(e: rustorb_dds::Error) -> Self {
+        Error(format!("DDS: {e}"))
+    }
+}
+
+impl From<rustorb_dds_ros2::Error> for Error {
+    fn from(e: rustorb_dds_ros2::Error) -> Self {
+        Error(e.to_string())
+    }
+}
+
+/// "No end" for the durations of [`Qos`].
+pub const INFINITE: u64 = u64::MAX;
+
+/// The QoS of a publisher or subscription, each policy decided (no
+/// "system default" left).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Qos {
+    /// RELIABLE, or else BEST_EFFORT.
+    pub reliable: bool,
+    /// TRANSIENT_LOCAL, or else VOLATILE.
+    pub transient_local: bool,
+    /// KEEP_ALL, or else KEEP_LAST(`depth`).
+    pub keep_all: bool,
+    /// Liveliness MANUAL_BY_TOPIC, or else AUTOMATIC.
+    pub manual_liveliness: bool,
+    /// The depth of KEEP_LAST, at least 1.
+    pub depth: usize,
+    /// The deadline in nanoseconds, or [`INFINITE`].
+    pub deadline_ns: u64,
+    /// The lifespan in nanoseconds, or [`INFINITE`] (publishers).
+    pub lifespan_ns: u64,
+    /// The liveliness lease in nanoseconds, or [`INFINITE`].
+    pub lease_ns: u64,
+}
+
+fn duration(ns: u64) -> Option<Duration> {
+    (ns != INFINITE).then(|| Duration::from_nanos(ns))
+}
+
+impl Qos {
+    fn reliability(&self) -> Reliability {
+        if self.reliable {
+            Reliability::reliable()
+        } else {
+            Reliability::best_effort()
+        }
+    }
+
+    fn durability(&self) -> DurabilityKind {
+        if self.transient_local {
+            DurabilityKind::TransientLocal
+        } else {
+            DurabilityKind::Volatile
+        }
+    }
+
+    fn history(&self) -> History {
+        if self.keep_all {
+            History::KeepAll
+        } else {
+            History::KeepLast(self.depth.max(1))
+        }
+    }
+
+    fn liveliness(&self) -> Liveliness {
+        Liveliness {
+            kind: if self.manual_liveliness {
+                LivelinessKind::ManualByTopic
+            } else {
+                LivelinessKind::Automatic
+            },
+            lease_duration: duration(self.lease_ns),
+        }
+    }
+
+    /// What the graph keeps of it.
+    fn profile(&self) -> QosProfile {
+        QosProfile {
+            reliable: self.reliable,
+            transient_local: self.transient_local,
+            depth: (!self.keep_all).then_some(self.depth.max(1)),
+        }
+    }
+}
+
+/// A context: a DDS participant, which ROS 2 sees as a participant of
+/// ROS 2 nodes.
+pub struct Context {
+    participant: RosParticipant,
+    publisher: Publisher,
+    subscriber: Subscriber,
+    graph: Guard,
+    /// The DDS types made, by ROS name.
+    types: Mutex<HashMap<String, rustorb_dds_ros2::MessageType>>,
+}
+
+impl Context {
+    /// A participant in DDS domain `domain_id`, of `enclave` (`/` when
+    /// empty).
+    pub fn new(domain_id: u32, enclave: &str) -> Result<Arc<Context>> {
+        let mut config = ParticipantConfig::new(domain_id);
+        let mut user_data = UserData::new();
+        user_data.set("enclave", if enclave.is_empty() { "/" } else { enclave });
+        config.user_data = user_data.to_bytes();
+        let participant = RosParticipant::with_config(config)?;
+        let publisher = participant.participant().create_publisher()?;
+        let subscriber = participant.participant().create_subscriber()?;
+        let graph = Guard(participant.graph_condition());
+        Ok(Arc::new(Context {
+            participant,
+            publisher,
+            subscriber,
+            graph,
+            types: Mutex::new(HashMap::new()),
+        }))
+    }
+
+    /// The condition triggered when the graph may have changed.
+    pub fn graph_condition(&self) -> &Guard {
+        &self.graph
+    }
+
+    fn prefix(&self) -> GuidPrefix {
+        self.participant.participant().guid().prefix
+    }
+
+    /// The DDS type of a message type, made once.
+    fn dds_type(&self, ty: &MessageType) -> Result<rustorb_dds_ros2::MessageType> {
+        let name = ty.ros_name();
+        let mut types = self.types.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(t) = types.get(&name) {
+            return Ok(t.clone());
+        }
+        if ty.interface() != "msg" {
+            return error(format!(
+                "{name}: only messages (pkg/msg/Name) can be used yet"
+            ));
+        }
+        let mut definitions = BTreeMap::new();
+        ty.definitions(&mut definitions);
+        let mut library = TypeLibrary::new();
+        for (n, text) in &definitions {
+            library.add_text(n, text)?;
+        }
+        let made = library.message(&name)?;
+        types.insert(name, made.clone());
+        Ok(made)
+    }
+}
+
+/// A node.
+pub struct Node {
+    ctx: Arc<Context>,
+    node: rustorb_dds_ros2::Node,
+}
+
+impl Node {
+    /// A node `name` in `namespace`, announced at once.
+    pub fn new(ctx: &Arc<Context>, name: &str, namespace: &str) -> Result<Node> {
+        Ok(Node {
+            ctx: ctx.clone(),
+            node: ctx.participant.create_node(namespace, name)?,
+        })
+    }
+
+    /// What a publisher or a subscription of `ty` on `dds_topic` needs:
+    /// the DDS type, its name, and the USER_DATA (the type hash).
+    fn endpoint(&self, ty: &MessageType) -> Result<(rustorb_dds_ros2::MessageType, Vec<u8>)> {
+        let dds = self.ctx.dds_type(ty)?;
+        let mut user_data = UserData::new();
+        if let Some((version, value)) = ty.hash() {
+            user_data.set_type_hash(&TypeHash { version, value });
+        }
+        Ok((dds, user_data.to_bytes()))
+    }
+}
+
+/// A publisher: a DDS writer of serialized messages.
+pub struct PublisherEntity {
+    writer: DataWriter<RawSample>,
+    ty: Arc<MessageType>,
+    _registration: Registration,
+}
+
+impl PublisherEntity {
+    /// A publisher of `ty` on DDS topic `dds_topic`, counted as an
+    /// endpoint of `node`.
+    pub fn new(
+        node: &Node,
+        ty: Arc<MessageType>,
+        dds_topic: &str,
+        qos: &Qos,
+    ) -> Result<PublisherEntity> {
+        let (dds, user_data) = node.endpoint(&ty)?;
+        let ctx = &node.ctx;
+        let topic = ctx
+            .participant
+            .participant()
+            .create_raw_topic(dds_topic, dds.dynamic_type())?;
+        let writer = ctx.publisher.create_datawriter_with_qos(
+            &topic,
+            DataWriterQos {
+                reliability: qos.reliability(),
+                durability: qos.durability(),
+                history: qos.history(),
+                deadline: duration(qos.deadline_ns),
+                lifespan: duration(qos.lifespan_ns),
+                liveliness: qos.liveliness(),
+                user_data: user_data.clone(),
+                ..DataWriterQos::default()
+            },
+        )?;
+        let registration = node.node.register_endpoint(
+            writer.guid(),
+            true,
+            dds_topic,
+            &dds.dynamic_type().get_name(),
+            &qos.profile(),
+            &user_data,
+        )?;
+        Ok(PublisherEntity {
+            writer,
+            ty,
+            _registration: registration,
+        })
+    }
+
+    /// The GID: the 16 octets of the GUID of the writer.
+    pub fn gid(&self) -> [u8; 16] {
+        self.writer.guid().to_bytes()
+    }
+
+    /// Serializes and writes the message at `message`.
+    ///
+    /// # Safety
+    ///
+    /// `message` must point to a valid message of the type.
+    pub unsafe fn publish(&self, message: *const c_void) -> Result<()> {
+        let payload = unsafe { self.ty.serialize(message) }?;
+        Ok(self.writer.write(&RawSample(payload))?)
+    }
+
+    /// Writes a message already serialized (with its encapsulation
+    /// header).
+    pub fn publish_serialized(&self, payload: &[u8]) -> Result<()> {
+        Ok(self.writer.write(&RawSample(payload.to_vec()))?)
+    }
+
+    /// How many subscriptions it is matched with.
+    pub fn matched(&self) -> usize {
+        self.writer.matched_subscriptions().len()
+    }
+
+    /// Waits until the reliable subscriptions have all it wrote. False
+    /// when `timeout` passes first.
+    pub fn wait_for_all_acked(&self, timeout: Duration) -> Result<bool> {
+        match self.writer.wait_for_acknowledgments(timeout) {
+            Ok(()) => Ok(true),
+            Err(rustorb_dds::Error::Timeout) => Ok(false),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Asserts the liveliness of the writer (MANUAL_BY_TOPIC).
+    pub fn assert_liveliness(&self) -> Result<()> {
+        Ok(self.writer.assert_liveliness()?)
+    }
+}
+
+/// What is known of a message taken.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct MessageInfo {
+    /// When it was written, in nanoseconds since the epoch; 0 when the
+    /// writer did not say.
+    pub source_timestamp: i64,
+    /// When it was taken (the time of arrival is not kept).
+    pub received_timestamp: i64,
+    /// Its sequence number at its writer.
+    pub sequence_number: u64,
+    /// The GID of its publisher.
+    pub publisher_gid: [u8; 16],
+}
+
+fn nanoseconds(t: Time) -> i64 {
+    // The fraction is in units of 2^-32 s (DDSI-RTPS 2.5, 9.3.2.1).
+    i64::from(t.seconds) * 1_000_000_000 + ((u64::from(t.fraction) * 1_000_000_000) >> 32) as i64
+}
+
+/// The function called when messages arrive, and its argument
+/// (`rmw_event_callback_t`).
+pub type NewMessageCallback = unsafe extern "C" fn(user_data: *const c_void, count: usize);
+
+#[derive(Default)]
+struct Listener {
+    callback: Option<(NewMessageCallback, usize)>,
+    /// The arrivals since there was a callback.
+    unread: usize,
+}
+
+/// A subscription: a DDS reader of serialized messages.
+pub struct SubscriptionEntity {
+    reader: DataReader<RawSample>,
+    ty: Arc<MessageType>,
+    condition: ReadCondition,
+    /// Set when the publications of this participant are to be left out.
+    ignore: Option<GuidPrefix>,
+    listener: Arc<Mutex<Listener>>,
+    _registration: Registration,
+}
+
+impl SubscriptionEntity {
+    /// A subscription to `ty` on DDS topic `dds_topic`, counted as an
+    /// endpoint of `node`.
+    pub fn new(
+        node: &Node,
+        ty: Arc<MessageType>,
+        dds_topic: &str,
+        qos: &Qos,
+        ignore_local_publications: bool,
+    ) -> Result<SubscriptionEntity> {
+        let (dds, user_data) = node.endpoint(&ty)?;
+        let ctx = &node.ctx;
+        let topic = ctx
+            .participant
+            .participant()
+            .create_raw_topic(dds_topic, dds.dynamic_type())?;
+        let reader = ctx.subscriber.create_datareader_with_qos(
+            &topic,
+            DataReaderQos {
+                reliability: qos.reliability(),
+                durability: qos.durability(),
+                history: qos.history(),
+                deadline: duration(qos.deadline_ns),
+                liveliness: qos.liveliness(),
+                user_data: user_data.clone(),
+                ..DataReaderQos::default()
+            },
+        )?;
+        let listener = Arc::new(Mutex::new(Listener::default()));
+        let l = listener.clone();
+        reader.on_data_available(move |_| {
+            let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
+            match l.callback {
+                Some((f, user_data)) => unsafe { f(user_data as *const c_void, 1) },
+                None => l.unread = l.unread.saturating_add(1),
+            }
+        });
+        let registration = node.node.register_endpoint(
+            reader.guid(),
+            false,
+            dds_topic,
+            &dds.dynamic_type().get_name(),
+            &qos.profile(),
+            &user_data,
+        )?;
+        Ok(SubscriptionEntity {
+            condition: reader.create_readcondition(StateFilter::ANY),
+            reader,
+            ty,
+            ignore: ignore_local_publications.then(|| ctx.prefix()),
+            listener,
+            _registration: registration,
+        })
+    }
+
+    /// Takes the next message, as its payload.
+    pub fn take_serialized(&self) -> Option<(Vec<u8>, MessageInfo)> {
+        loop {
+            let sample = self.reader.max_samples(1).take().pop()?;
+            if self.ignore == Some(sample.info.writer.prefix) {
+                continue;
+            }
+            // A sample without data tells of an instance; topics of ROS 2
+            // have one.
+            let Some(RawSample(payload)) = sample.data else {
+                continue;
+            };
+            let info = MessageInfo {
+                source_timestamp: sample.info.source_timestamp.map_or(0, nanoseconds),
+                received_timestamp: nanoseconds(Time::now()),
+                sequence_number: sample.info.sequence_number.0 as u64,
+                publisher_gid: sample.info.writer.to_bytes(),
+            };
+            return Some((payload, info));
+        }
+    }
+
+    /// Takes the next message into the message at `message`. `None` when
+    /// there is none.
+    ///
+    /// # Safety
+    ///
+    /// `message` must point to a valid, initialized message of the type.
+    pub unsafe fn take(&self, message: *mut c_void) -> Result<Option<MessageInfo>> {
+        let Some((payload, info)) = self.take_serialized() else {
+            return Ok(None);
+        };
+        unsafe { self.ty.deserialize(&payload, message) }?;
+        Ok(Some(info))
+    }
+
+    /// How many publishers it is matched with.
+    pub fn matched(&self) -> usize {
+        self.reader.matched_publications().len()
+    }
+
+    /// Sets, or with `None` removes, the function called when messages
+    /// arrive. It is called at once for those that arrived while there
+    /// was none.
+    pub fn set_callback(&self, callback: Option<(NewMessageCallback, *const c_void)>) {
+        let mut l = self.listener.lock().unwrap_or_else(|e| e.into_inner());
+        l.callback = callback.map(|(f, user_data)| (f, user_data as usize));
+        if let Some((f, user_data)) = callback {
+            let unread = std::mem::take(&mut l.unread);
+            if unread > 0 {
+                unsafe { f(user_data, unread) };
+            }
+        }
+    }
+}
+
+impl Drop for SubscriptionEntity {
+    fn drop(&mut self) {
+        self.reader.clear_listener();
+    }
+}
+
+/// A guard condition.
+#[derive(Clone, Debug, Default)]
+pub struct Guard(GuardCondition);
+
+impl Guard {
+    /// A guard condition, not triggered.
+    pub fn new() -> Guard {
+        Guard::default()
+    }
+
+    /// Triggers it: a wait it is in returns.
+    pub fn trigger(&self) {
+        self.0.set_trigger_value(true);
+    }
+}
+
+/// A wait set.
+#[derive(Debug, Default)]
+pub struct WaitSetEntity {
+    wait_set: WaitSet,
+}
+
+impl WaitSetEntity {
+    /// A wait set.
+    pub fn new() -> WaitSetEntity {
+        WaitSetEntity::default()
+    }
+
+    /// Waits until a subscription has a message or a guard condition is
+    /// triggered, or `timeout` passes (`None`: without end). Then each
+    /// entry that is not ready is set to `None`; a guard condition that
+    /// is, is no longer triggered. False when nothing is ready.
+    pub fn wait(
+        &self,
+        subscriptions: &mut [Option<&SubscriptionEntity>],
+        guards: &mut [Option<&Guard>],
+        timeout: Option<Duration>,
+    ) -> Result<bool> {
+        for s in subscriptions.iter().flatten() {
+            self.wait_set.attach_condition(&s.condition)?;
+        }
+        for g in guards.iter().flatten() {
+            self.wait_set.attach_condition(&g.0)?;
+        }
+        let waited = self.wait_set.wait(timeout.unwrap_or(Duration::MAX));
+        for c in self.wait_set.conditions() {
+            let _ = self.wait_set.detach_condition(c);
+        }
+        match waited {
+            Ok(_) | Err(rustorb_dds::Error::Timeout) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let mut ready = false;
+        for s in subscriptions.iter_mut() {
+            if s.is_some_and(|s| s.condition.trigger_value()) {
+                ready = true;
+            } else {
+                *s = None;
+            }
+        }
+        for g in guards.iter_mut() {
+            if g.is_some_and(|g| g.0.trigger_value()) {
+                ready = true;
+            } else {
+                *g = None;
+            }
+        }
+        // Each triggered condition once, also when it is in the set
+        // twice.
+        for g in guards.iter().flatten() {
+            g.0.set_trigger_value(false);
+        }
+        Ok(ready)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::types::tests::{Outer, outer_type, sample};
+    use std::time::Instant;
+
+    const QOS: Qos = Qos {
+        reliable: true,
+        transient_local: false,
+        keep_all: false,
+        manual_liveliness: false,
+        depth: 10,
+        deadline_ns: INFINITE,
+        lifespan_ns: INFINITE,
+        lease_ns: INFINITE,
+    };
+
+    /// A domain of this process alone, as far as that can be told.
+    fn domain(n: u32) -> u32 {
+        100 + (std::process::id() % 100) + n
+    }
+
+    fn until(what: &str, mut f: impl FnMut() -> bool) {
+        let end = Instant::now() + Duration::from_secs(20);
+        while !f() {
+            assert!(Instant::now() < end, "{what}: not in 20 s");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn publishes_and_takes() {
+        let ty = outer_type();
+        let a = Context::new(domain(0), "").unwrap();
+        let b = Context::new(domain(0), "/enclave").unwrap();
+        let talker = Node::new(&a, "talker", "/").unwrap();
+        let listener = Node::new(&b, "listener", "/ns").unwrap();
+        let publisher = PublisherEntity::new(&talker, ty.clone(), "rt/outer", &QOS).unwrap();
+        let subscription =
+            SubscriptionEntity::new(&listener, ty.clone(), "rt/outer", &QOS, false).unwrap();
+        until("matched", || {
+            publisher.matched() == 1 && subscription.matched() == 1
+        });
+
+        let wait_set = WaitSetEntity::new();
+        let none = wait_set
+            .wait(&mut [Some(&subscription)], &mut [], Some(Duration::ZERO))
+            .unwrap();
+        assert!(!none);
+
+        let message = sample();
+        unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
+        let mut subscriptions = [Some(&subscription)];
+        let ready = wait_set
+            .wait(&mut subscriptions, &mut [], Some(Duration::from_secs(20)))
+            .unwrap();
+        assert!(ready && subscriptions[0].is_some());
+
+        let mut taken = Outer::default();
+        let info = unsafe { subscription.take((&raw mut taken).cast()) }
+            .unwrap()
+            .expect("a message");
+        assert_eq!(taken, message);
+        assert_eq!(info.publisher_gid, publisher.gid());
+        assert!(info.source_timestamp > 0 && info.received_timestamp > 0);
+        assert_eq!(info.sequence_number, 1);
+        assert!(
+            unsafe { subscription.take((&raw mut taken).cast()) }
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            publisher
+                .wait_for_all_acked(Duration::from_secs(20))
+                .unwrap()
+        );
+
+        // The graph has both nodes and both ends of the topic.
+        until("graph", || {
+            let graph = a.participant.graph().unwrap();
+            graph.node_names().len() == 2
+                && graph.publishers("/outer").len() == 1
+                && graph.subscriptions("/outer").len() == 1
+        });
+    }
+
+    #[test]
+    fn ignores_its_own_publications_when_asked() {
+        let ty = outer_type();
+        let ctx = Context::new(domain(1), "").unwrap();
+        let node = Node::new(&ctx, "both", "/").unwrap();
+        let publisher = PublisherEntity::new(&node, ty.clone(), "rt/own", &QOS).unwrap();
+        let all = SubscriptionEntity::new(&node, ty.clone(), "rt/own", &QOS, false).unwrap();
+        let others = SubscriptionEntity::new(&node, ty.clone(), "rt/own", &QOS, true).unwrap();
+        until("matched", || publisher.matched() == 2);
+        let message = sample();
+        unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
+        let mut taken = Outer::default();
+        until("taken", || {
+            unsafe { all.take((&raw mut taken).cast()) }
+                .unwrap()
+                .is_some()
+        });
+        assert_eq!(taken, message);
+        assert!(
+            publisher
+                .wait_for_all_acked(Duration::from_secs(20))
+                .unwrap()
+        );
+        assert!(
+            unsafe { others.take((&raw mut taken).cast()) }
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn guards_wake_a_wait_once() {
+        let wait_set = WaitSetEntity::new();
+        let (first, second) = (Guard::new(), Guard::new());
+        let mut guards = [Some(&first), Some(&second)];
+        let started = Instant::now();
+        let ready = wait_set
+            .wait(&mut [], &mut guards, Some(Duration::from_millis(50)))
+            .unwrap();
+        assert!(!ready && guards.iter().all(Option::is_none));
+        assert!(started.elapsed() >= Duration::from_millis(50));
+
+        let other = second.clone();
+        let trigger = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            other.trigger();
+        });
+        let mut guards = [Some(&first), Some(&second)];
+        assert!(wait_set.wait(&mut [], &mut guards, None).unwrap());
+        assert!(guards[0].is_none() && guards[1].is_some());
+        trigger.join().unwrap();
+        // Taken by that wait: not triggered any more.
+        let mut guards = [Some(&first), Some(&second)];
+        assert!(
+            !wait_set
+                .wait(&mut [], &mut guards, Some(Duration::ZERO))
+                .unwrap()
+        );
+    }
+
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    unsafe extern "C" fn count(_: *const c_void, n: usize) {
+        CALLS.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[test]
+    fn calls_back_for_new_messages() {
+        let ty = outer_type();
+        let ctx = Context::new(domain(2), "").unwrap();
+        let node = Node::new(&ctx, "node", "/").unwrap();
+        let publisher = PublisherEntity::new(&node, ty.clone(), "rt/cb", &QOS).unwrap();
+        let subscription =
+            SubscriptionEntity::new(&node, ty.clone(), "rt/cb", &QOS, false).unwrap();
+        until("matched", || publisher.matched() == 1);
+        let message = sample();
+        let calls = || CALLS.load(std::sync::atomic::Ordering::SeqCst);
+        // One before there is a callback: told when it is set.
+        unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
+        assert!(
+            publisher
+                .wait_for_all_acked(Duration::from_secs(20))
+                .unwrap()
+        );
+        until("arrived", || subscription.condition.trigger_value());
+        assert_eq!(calls(), 0);
+        subscription.set_callback(Some((count, std::ptr::null())));
+        assert_eq!(calls(), 1);
+        unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
+        until("called", || calls() == 2);
+        subscription.set_callback(None);
+    }
+
+    #[test]
+    fn refuses_bad_node_names() {
+        let ctx = Context::new(domain(3), "").unwrap();
+        let node = Node::new(&ctx, "node", "/").unwrap();
+        assert!(Node::new(&ctx, "not a name", "/").is_err());
+        assert!(Node::new(&ctx, "name", "no_slash").is_err());
+        drop(node);
+    }
+}
