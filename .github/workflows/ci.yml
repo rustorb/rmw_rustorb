@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # The core alone: no ROS 2 needed.
+  core:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rmw_rustorb/core
+      - run: cargo fmt --check
+        working-directory: rmw_rustorb/core
+      - run: cargo clippy --locked --all-targets -- -D warnings
+        working-directory: rmw_rustorb/core
+      - run: cargo test --locked
+        working-directory: rmw_rustorb/core
+
+  # The package built and tested with colcon in the ROS 2 images.
+  colcon:
+    runs-on: ubuntu-24.04
+    container: ros:${{ matrix.distro }}-ros-base
+    continue-on-error: ${{ matrix.distro == 'rolling' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        distro: [jazzy, lyrical, rolling]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: src/rmw_rustorb
+      - name: Install curl
+        run: apt-get update -qq && apt-get install -y -qq curl
+      - uses: dtolnay/rust-toolchain@stable
+      - name: colcon build
+        shell: bash
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          colcon build --event-handlers console_direct+
+      - name: colcon test
+        shell: bash
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          colcon test --event-handlers console_direct+
+          colcon test-result --verbose
+      - name: Only rmw functions are exported
+        shell: bash
+        run: |
+          ! nm -D --defined-only install/rmw_rustorb/lib/librmw_rustorb.so \
+            | grep ' T ' | grep -v ' rmw_'
