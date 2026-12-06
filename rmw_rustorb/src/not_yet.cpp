@@ -21,6 +21,17 @@
   RMW_SET_ERROR_MSG(#name " is not supported yet by rmw_rustorb"); \
   return RMW_RET_UNSUPPORTED;
 
+// The response is `void *` up to Lyrical and `const void *` in Rolling:
+// take the type from the declaration.
+template<typename F>
+struct ThirdArgument;
+template<typename R, typename A, typename B, typename C>
+struct ThirdArgument<R(A, B, C)>
+{
+  using type = C;
+};
+using ResponsePointer = ThirdArgument<decltype(rmw_send_response)>::type;
+
 extern "C"
 {
 // ---- Services and clients ----
@@ -104,7 +115,7 @@ rmw_take_request(const rmw_service_t *, rmw_service_info_t *, void *, bool *)
 }
 
 rmw_ret_t
-rmw_send_response(const rmw_service_t *, rmw_request_id_t *, void *)
+rmw_send_response(const rmw_service_t *, rmw_request_id_t *, ResponsePointer)
 {
   NOT_YET(rmw_send_response)
 }
