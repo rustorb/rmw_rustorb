@@ -9,6 +9,12 @@
 #include "rmw/get_topic_endpoint_info.h"
 #include "rmw/get_topic_names_and_types.h"
 
+// Since Lyrical.
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#define RRMW_HAS_SERVICE_ENDPOINT_INFO
+#endif
+
 #include "common.hpp"
 
 #define NOT_YET(name) \
@@ -222,6 +228,24 @@ rmw_get_subscriptions_info_by_topic(
 {
   NOT_YET(rmw_get_subscriptions_info_by_topic)
 }
+
+#ifdef RRMW_HAS_SERVICE_ENDPOINT_INFO
+rmw_ret_t
+rmw_get_clients_info_by_service(
+  const rmw_node_t *, rcutils_allocator_t *, const char *, bool,
+  rmw_service_endpoint_info_array_t *)
+{
+  NOT_YET(rmw_get_clients_info_by_service)
+}
+
+rmw_ret_t
+rmw_get_servers_info_by_service(
+  const rmw_node_t *, rcutils_allocator_t *, const char *, bool,
+  rmw_service_endpoint_info_array_t *)
+{
+  NOT_YET(rmw_get_servers_info_by_service)
+}
+#endif
 
 // ---- Not planned ----
 
