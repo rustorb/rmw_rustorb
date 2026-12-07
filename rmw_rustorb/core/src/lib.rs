@@ -9,6 +9,7 @@ use std::ffi::{CStr, c_char};
 pub mod entities;
 pub mod ffi;
 pub mod graph;
+pub mod services;
 pub mod types;
 
 /// The identifier of this rmw implementation.

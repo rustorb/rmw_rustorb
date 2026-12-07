@@ -42,6 +42,27 @@ struct Subscription
   rmw_qos_profile_t qos{};
 };
 
+// Behind rmw_client_t::data.
+struct Client
+{
+  rrmw_client * core = nullptr;
+  // The QoS of its writer and of its reader.
+  rmw_qos_profile_t qos{};
+};
+
+// Behind rmw_service_t::data.
+struct Service
+{
+  rrmw_service * core = nullptr;
+  rmw_qos_profile_t qos{};
+};
+
+// The response of rmw_send_response is `void *` up to Lyrical and
+// `const void *` in Rolling: take the type from the declaration.
+template<typename R, typename A, typename B, typename C>
+C third_argument(R (*)(A, B, C));
+using ResponsePointer = decltype(third_argument(&rmw_send_response));
+
 /// Whether an identifier is that of this implementation.
 inline bool ours(const char * identifier)
 {

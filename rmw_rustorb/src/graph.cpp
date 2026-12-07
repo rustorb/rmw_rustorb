@@ -20,6 +20,12 @@
 #include "rmw/validate_node_name.h"
 #include "rosidl_runtime_c/type_hash.h"
 
+// Since Lyrical.
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#define RRMW_HAS_SERVICE_ENDPOINT_INFO
+#endif
+
 #include "common.hpp"
 
 namespace
@@ -344,6 +350,100 @@ rmw_ret_t endpoints_info(
   return ret;
 }
 
+#ifdef RRMW_HAS_SERVICE_ENDPOINT_INFO
+// The clients or the servers of a service: each has two endpoints, its
+// reader and its writer, in that order.
+rmw_ret_t service_endpoints_info(
+  const rmw_node_t * node, rcutils_allocator_t * allocator, const char * service_name,
+  bool no_mangle, bool clients, rmw_service_endpoint_info_array_t * info_array)
+{
+  RRMW_CHECK_NODE(node);
+  RRMW_CHECK_ALLOCATOR(allocator);
+  RRMW_CHECK_NULL(service_name, RMW_RET_INVALID_ARGUMENT);
+  if (rmw_service_endpoint_info_array_check_zero(info_array) != RMW_RET_OK) {
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  if (no_mangle) {
+    // A service is two DDS topics: there is no name of DDS to look for.
+    RMW_SET_ERROR_MSG(
+      "no_mangle is not supported for services: ask for the endpoints of their topics");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  const rrmw_context * context = context_of(node);
+  if (!context) {
+    return RMW_RET_ERROR;
+  }
+  Endpoints endpoints(rrmw_service_endpoints_of(context, clients, service_name));
+  if (!endpoints) {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  const size_t count = rrmw_endpoints_len(endpoints.get()) / 2;
+  if (count == 0) {
+    return RMW_RET_OK;
+  }
+  rmw_ret_t ret = rmw_service_endpoint_info_array_init_with_size(info_array, count, allocator);
+  if (ret != RMW_RET_OK) {
+    return ret;
+  }
+  for (size_t i = 0; i < count && ret == RMW_RET_OK; ++i) {
+    rrmw_endpoint_info reader{};
+    rrmw_endpoint_info writer{};
+    if (!rrmw_endpoints_get(endpoints.get(), 2 * i, &reader) ||
+      !rrmw_endpoints_get(endpoints.get(), 2 * i + 1, &writer))
+    {
+      RMW_SET_ERROR_MSG("an endpoint of the graph is missing");
+      ret = RMW_RET_ERROR;
+      break;
+    }
+    rmw_service_endpoint_info_t * info = &info_array->info_array[i];
+    // What tells the request: of a client its writer, of a server its
+    // reader.
+    const rrmw_endpoint_info & request = clients ? writer : reader;
+    rosidl_type_hash_t hash = rosidl_get_zero_initialized_type_hash();
+    hash.version = request.hash_version;
+    std::memcpy(hash.value, request.hash, sizeof(hash.value));
+    uint8_t gids[2 * RMW_GID_STORAGE_SIZE] = {};
+    std::memcpy(gids, reader.gid, sizeof(reader.gid));
+    std::memcpy(gids + RMW_GID_STORAGE_SIZE, writer.gid, sizeof(writer.gid));
+    const rmw_qos_profile_t qos[2] = {qos_of(reader), qos_of(writer)};
+    ret = rmw_service_endpoint_info_set_node_name(info, request.node_name, allocator);
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_node_namespace(
+        info, request.node_namespace, allocator);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_service_type(info, request.type_name, allocator);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_service_type_hash(info, &hash);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_endpoint_type(
+        info, clients ? RMW_ENDPOINT_CLIENT : RMW_ENDPOINT_SERVER);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_endpoint_count(info, 2);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_gids(info, gids, 2, RMW_GID_STORAGE_SIZE, allocator);
+    }
+    if (ret == RMW_RET_OK) {
+      ret = rmw_service_endpoint_info_set_qos_profiles(info, qos, 2, allocator);
+    }
+  }
+  if (ret != RMW_RET_OK) {
+    rcutils_error_string_t first = rmw_get_error_string();
+    rmw_reset_error();
+    if (rmw_service_endpoint_info_array_fini(info_array, allocator) != RMW_RET_OK) {
+      rmw_reset_error();
+    }
+    RMW_SET_ERROR_MSG(first.str);
+  }
+  return ret;
+}
+#endif
+
 }  // namespace
 
 extern "C"
@@ -464,4 +564,22 @@ rmw_get_subscriptions_info_by_topic(
 {
   return ::endpoints_info(node, allocator, topic_name, no_mangle, false, subscriptions_info);
 }
+
+#ifdef RRMW_HAS_SERVICE_ENDPOINT_INFO
+rmw_ret_t
+rmw_get_clients_info_by_service(
+  const rmw_node_t * node, rcutils_allocator_t * allocator, const char * service_name,
+  bool no_mangle, rmw_service_endpoint_info_array_t * clients_info)
+{
+  return ::service_endpoints_info(node, allocator, service_name, no_mangle, true, clients_info);
+}
+
+rmw_ret_t
+rmw_get_servers_info_by_service(
+  const rmw_node_t * node, rcutils_allocator_t * allocator, const char * service_name,
+  bool no_mangle, rmw_service_endpoint_info_array_t * servers_info)
+{
+  return ::service_endpoints_info(node, allocator, service_name, no_mangle, false, servers_info);
+}
+#endif
 }  // extern "C"

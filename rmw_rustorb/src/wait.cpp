@@ -104,10 +104,28 @@ rmw_wait(
     if (wait_timeout && wait_timeout->sec < 9223372036u) {
       timeout = wait_timeout->sec * 1000000000u + wait_timeout->nsec;
     }
+    std::vector<const rrmw_service *> ready_services;
+    if (services) {
+      ready_services.reserve(services->service_count);
+      for (size_t i = 0; i < services->service_count; ++i) {
+        auto data = static_cast<rmw_rustorb::Service *>(services->services[i]);
+        ready_services.push_back(data ? data->core : nullptr);
+      }
+    }
+    std::vector<const rrmw_client *> ready_clients;
+    if (clients) {
+      ready_clients.reserve(clients->client_count);
+      for (size_t i = 0; i < clients->client_count; ++i) {
+        auto data = static_cast<rmw_rustorb::Client *>(clients->clients[i]);
+        ready_clients.push_back(data ? data->core : nullptr);
+      }
+    }
     int32_t ready = rrmw_wait(
       static_cast<const rrmw_wait_set *>(wait_set->data),
       ready_subscriptions.data(), ready_subscriptions.size(),
-      ready_guards.data(), ready_guards.size(), timeout);
+      ready_guards.data(), ready_guards.size(),
+      ready_services.data(), ready_services.size(),
+      ready_clients.data(), ready_clients.size(), timeout);
     if (ready < 0) {
       RMW_SET_ERROR_MSG(rrmw_last_error());
       return RMW_RET_ERROR;
@@ -122,17 +140,17 @@ rmw_wait(
         guard_conditions->guard_conditions[i] = nullptr;
       }
     }
-    // There are no services, clients or events yet: none is ready.
-    if (services) {
-      for (size_t i = 0; i < services->service_count; ++i) {
+    for (size_t i = 0; i < ready_services.size(); ++i) {
+      if (!ready_services[i]) {
         services->services[i] = nullptr;
       }
     }
-    if (clients) {
-      for (size_t i = 0; i < clients->client_count; ++i) {
+    for (size_t i = 0; i < ready_clients.size(); ++i) {
+      if (!ready_clients[i]) {
         clients->clients[i] = nullptr;
       }
     }
+    // There are no events yet: none is ready.
     if (events) {
       for (size_t i = 0; i < events->event_count; ++i) {
         events->events[i] = nullptr;
