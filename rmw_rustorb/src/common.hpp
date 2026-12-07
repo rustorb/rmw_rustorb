@@ -97,6 +97,16 @@ char * copy_string(const char * s);
 
 }  // namespace rmw_rustorb
 
+// What rmw_service_server_is_available and rmw_destroy_wait_set answer
+// to a missing argument: an error up to Jazzy, an invalid argument
+// since (the tests of rmw implementations of each ask so). The header
+// that came with Lyrical tells which.
+#if __has_include("rmw/get_service_endpoint_info.h")
+#define RRMW_RET_MISSING RMW_RET_INVALID_ARGUMENT
+#else
+#define RRMW_RET_MISSING RMW_RET_ERROR
+#endif
+
 #define RRMW_CHECK_NULL(argument, result) \
   if (!(argument)) { \
     RMW_SET_ERROR_MSG(#argument " is null"); \

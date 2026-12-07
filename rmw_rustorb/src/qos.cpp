@@ -181,8 +181,9 @@ void add_reason(char * reason, size_t reason_size, const char * text)
   }
 }
 
-// Whether a policy of the profile is not said: liveliness left to the
-// system is not among them, it is automatic on both sides.
+// Whether a policy of the profile is not said. Liveliness left to the
+// system counts too, although it is automatic on both sides here: a
+// caller cannot know that, and rmw_fastrtps_cpp answers the same.
 bool undecided(const rmw_qos_profile_t & p)
 {
   return p.reliability == RMW_QOS_POLICY_RELIABILITY_SYSTEM_DEFAULT ||
@@ -192,6 +193,7 @@ bool undecided(const rmw_qos_profile_t & p)
          p.durability == RMW_QOS_POLICY_DURABILITY_UNKNOWN ||
          p.durability == RMW_QOS_POLICY_DURABILITY_BEST_AVAILABLE ||
          p.liveliness == RMW_QOS_POLICY_LIVELINESS_UNKNOWN ||
+         p.liveliness == RMW_QOS_POLICY_LIVELINESS_SYSTEM_DEFAULT ||
          p.liveliness == RMW_QOS_POLICY_LIVELINESS_BEST_AVAILABLE;
 }
 

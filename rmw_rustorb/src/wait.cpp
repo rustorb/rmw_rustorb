@@ -62,7 +62,7 @@ rmw_create_wait_set(rmw_context_t * context, size_t /*max_conditions*/)
 rmw_ret_t
 rmw_destroy_wait_set(rmw_wait_set_t * wait_set)
 {
-  RRMW_CHECK_NULL(wait_set, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(wait_set, RRMW_RET_MISSING);
   RRMW_CHECK_OURS(wait_set, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
   rrmw_wait_set_free(static_cast<rrmw_wait_set *>(wait_set->data));
   rmw_wait_set_free(wait_set);
