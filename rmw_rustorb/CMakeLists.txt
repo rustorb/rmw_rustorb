@@ -135,6 +135,16 @@ if(BUILD_TESTING)
     )
   endforeach()
 
+  # rosbag2 records the talker and plays to the listener, with
+  # rmw_rustorb, where it is installed.
+  math(EXPR domain "${domain} + 1")
+  ament_add_test(bag_records_and_plays
+    COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/bag.sh" "$<TARGET_FILE:pubsub>" ${domain}
+    GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+    APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+    TIMEOUT 180
+  )
+
   # A host and a viewer of the graph with rclcpp, in the same pairings.
   add_executable(graph test/graph.cpp)
   target_link_libraries(graph rclcpp::rclcpp ${std_msgs_TARGETS})

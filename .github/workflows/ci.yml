@@ -41,12 +41,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src/rmw_rustorb
-      # test_msgs: the messages of the tests. rmw_fastrtps_cpp, which the
-      # tests compare with when it is there, is in the image.
-      - name: Install curl and test_msgs
+      # test_msgs: the messages of the tests; rosbag2: a test records and
+      # plays with it. rmw_fastrtps_cpp, which the tests compare with when
+      # it is there, is in the image.
+      - name: Install curl, test_msgs and rosbag2
         run: |
           apt-get update -qq
-          apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs
+          apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs \
+            ros-${{ matrix.distro }}-rosbag2
       - uses: dtolnay/rust-toolchain@stable
       - name: colcon build
         shell: bash
@@ -59,6 +61,19 @@ jobs:
           source /opt/ros/${{ matrix.distro }}/setup.bash
           colcon test --event-handlers console_direct+
           colcon test-result --verbose
+      # The tests ROS 2 has for every rmw implementation, of the branch
+      # of the distribution, with rmw_rustorb.
+      - name: test_rmw_implementation
+        shell: bash
+        run: |
+          apt-get install -y -qq ros-${{ matrix.distro }}-osrf-testing-tools-cpp
+          git clone -q --depth 1 -b ${{ matrix.distro }} \
+            https://github.com/ros2/rmw_implementation /tmp/rmw_implementation
+          source install/setup.bash
+          colcon build --base-paths /tmp/rmw_implementation/test_rmw_implementation \
+            --build-base /tmp/conformance/build --install-base /tmp/conformance/install
+          cd /tmp/conformance/build/test_rmw_implementation
+          ctest -R __rmw_rustorb --no-tests=error --output-on-failure
       - name: Only rmw functions are exported
         shell: bash
         run: |

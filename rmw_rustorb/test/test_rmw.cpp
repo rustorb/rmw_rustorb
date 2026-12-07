@@ -278,25 +278,34 @@ TEST_F(Rmw, qos_left_to_the_system) {
 TEST(Qos, compatibility) {
   rmw_qos_compatibility_type_t compatibility;
   char reason[256];
+  // The profiles of rmw leave liveliness to the system: said here, so
+  // that nothing is left open.
+  rmw_qos_profile_t reliable = rmw_qos_profile_default;
+  reliable.liveliness = RMW_QOS_POLICY_LIVELINESS_AUTOMATIC;
+  rmw_qos_profile_t best_effort = rmw_qos_profile_sensor_data;
+  best_effort.liveliness = RMW_QOS_POLICY_LIVELINESS_AUTOMATIC;
   ASSERT_EQ(
     rmw_qos_profile_check_compatible(
-      rmw_qos_profile_default, rmw_qos_profile_default, &compatibility, reason,
-      sizeof(reason)), RMW_RET_OK);
+      reliable, reliable, &compatibility, reason, sizeof(reason)), RMW_RET_OK);
   EXPECT_EQ(compatibility, RMW_QOS_COMPATIBILITY_OK);
   EXPECT_STREQ(reason, "");
   // A best effort publisher and a reliable subscription do not match.
   ASSERT_EQ(
     rmw_qos_profile_check_compatible(
-      rmw_qos_profile_sensor_data, rmw_qos_profile_default, &compatibility, reason,
-      sizeof(reason)), RMW_RET_OK);
+      best_effort, reliable, &compatibility, reason, sizeof(reason)), RMW_RET_OK);
   EXPECT_EQ(compatibility, RMW_QOS_COMPATIBILITY_ERROR);
   EXPECT_NE(std::string(reason).find("reliable"), std::string::npos);
   // The reverse does.
   ASSERT_EQ(
-    rmw_qos_profile_check_compatible(
-      rmw_qos_profile_default, rmw_qos_profile_sensor_data, &compatibility, nullptr, 0),
+    rmw_qos_profile_check_compatible(reliable, best_effort, &compatibility, nullptr, 0),
     RMW_RET_OK);
   EXPECT_EQ(compatibility, RMW_QOS_COMPATIBILITY_OK);
+  // With a policy left to the system, it may come out either way.
+  ASSERT_EQ(
+    rmw_qos_profile_check_compatible(
+      rmw_qos_profile_default, rmw_qos_profile_default, &compatibility, nullptr, 0),
+    RMW_RET_OK);
+  EXPECT_EQ(compatibility, RMW_QOS_COMPATIBILITY_WARNING);
   ASSERT_EQ(
     rmw_qos_profile_check_compatible(
       rmw_qos_profile_system_default, rmw_qos_profile_default, &compatibility, nullptr, 0),

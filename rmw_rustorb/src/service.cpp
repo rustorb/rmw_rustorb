@@ -7,7 +7,10 @@
 
 #include "rmw/allocators.h"
 #include "rosidl_runtime_c/service_type_support_struct.h"
+#include "rcutils/error_handling.h"
 #include "rosidl_runtime_c/type_hash.h"
+#include "rosidl_typesupport_introspection_c/identifier.h"
+#include "rosidl_typesupport_introspection_cpp/identifier.hpp"
 
 #include "common.hpp"
 #include "typesupport.hpp"
@@ -46,6 +49,20 @@ bool prepare(
   // left to the system is decided as for a publisher (reliable).
   if (!rmw_rustorb::decide_qos(*qos_policies, true, qos, actual)) {
     return false;
+  }
+  // The type support must be one this implementation reads: asked by
+  // its handle, as a type support of another kind has no such handle.
+  if (!get_service_typesupport_handle(type_support, rosidl_typesupport_introspection_c__identifier)) {
+    rcutils_reset_error();
+    if (!get_service_typesupport_handle(
+        type_support, rosidl_typesupport_introspection_cpp::typesupport_identifier))
+    {
+      rcutils_reset_error();
+      RMW_SET_ERROR_MSG(
+        "service type support offers neither rosidl_typesupport_introspection_c "
+        "nor rosidl_typesupport_introspection_cpp");
+      return false;
+    }
   }
   if (!type_support->request_typesupport || !type_support->response_typesupport) {
     RMW_SET_ERROR_MSG("the service type support does not give its request and response");
@@ -240,11 +257,11 @@ rmw_ret_t
 rmw_service_server_is_available(
   const rmw_node_t * node, const rmw_client_t * client, bool * is_available)
 {
-  RRMW_CHECK_NULL(node, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(node, RRMW_RET_MISSING);
   RRMW_CHECK_OURS(node, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
-  RRMW_CHECK_NULL(client, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(client, RRMW_RET_MISSING);
   RRMW_CHECK_OURS(client, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
-  RRMW_CHECK_NULL(is_available, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(is_available, RRMW_RET_MISSING);
   *is_available = rrmw_client_server_available(data_of(client)->core);
   return RMW_RET_OK;
 }
