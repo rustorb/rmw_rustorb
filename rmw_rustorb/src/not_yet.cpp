@@ -1,15 +1,8 @@
-// The rmw functions of the stages to come: services and clients, and
-// what is not planned (network flow endpoints, dynamic
-// messages). Each says it is not supported. See README.md for the plan.
+// The rmw functions that are not planned (network flow endpoints,
+// dynamic messages). Each says it is not supported.
 
 #include "rmw/dynamic_message_type_support.h"
 #include "rmw/get_network_flow_endpoints.h"
-
-// Since Lyrical.
-#if __has_include("rmw/get_service_endpoint_info.h")
-#include "rmw/get_service_endpoint_info.h"
-#define RRMW_HAS_SERVICE_ENDPOINT_INFO
-#endif
 
 #include "common.hpp"
 
@@ -17,138 +10,8 @@
   RMW_SET_ERROR_MSG(#name " is not supported yet by rmw_rustorb"); \
   return RMW_RET_UNSUPPORTED;
 
-// The response is `void *` up to Lyrical and `const void *` in Rolling:
-// take the type from the declaration.
-template<typename R, typename A, typename B, typename C>
-C third_argument(R (*)(A, B, C));
-using ResponsePointer = decltype(third_argument(&rmw_send_response));
-
 extern "C"
 {
-// ---- Services and clients ----
-
-rmw_client_t *
-rmw_create_client(
-  const rmw_node_t *, const rosidl_service_type_support_t *, const char *,
-  const rmw_qos_profile_t *)
-{
-  RMW_SET_ERROR_MSG("rmw_create_client is not supported yet by rmw_rustorb");
-  return nullptr;
-}
-
-rmw_ret_t
-rmw_destroy_client(rmw_node_t *, rmw_client_t *)
-{
-  NOT_YET(rmw_destroy_client)
-}
-
-rmw_ret_t
-rmw_send_request(const rmw_client_t *, const void *, int64_t *)
-{
-  NOT_YET(rmw_send_request)
-}
-
-rmw_ret_t
-rmw_take_response(const rmw_client_t *, rmw_service_info_t *, void *, bool *)
-{
-  NOT_YET(rmw_take_response)
-}
-
-rmw_ret_t
-rmw_client_request_publisher_get_actual_qos(const rmw_client_t *, rmw_qos_profile_t *)
-{
-  NOT_YET(rmw_client_request_publisher_get_actual_qos)
-}
-
-rmw_ret_t
-rmw_client_response_subscription_get_actual_qos(const rmw_client_t *, rmw_qos_profile_t *)
-{
-  NOT_YET(rmw_client_response_subscription_get_actual_qos)
-}
-
-rmw_ret_t
-rmw_client_set_on_new_response_callback(rmw_client_t *, rmw_event_callback_t, const void *)
-{
-  NOT_YET(rmw_client_set_on_new_response_callback)
-}
-
-rmw_ret_t
-rmw_get_gid_for_client(const rmw_client_t *, rmw_gid_t *)
-{
-  NOT_YET(rmw_get_gid_for_client)
-}
-
-rmw_ret_t
-rmw_service_server_is_available(const rmw_node_t *, const rmw_client_t *, bool *)
-{
-  NOT_YET(rmw_service_server_is_available)
-}
-
-rmw_service_t *
-rmw_create_service(
-  const rmw_node_t *, const rosidl_service_type_support_t *, const char *,
-  const rmw_qos_profile_t *)
-{
-  RMW_SET_ERROR_MSG("rmw_create_service is not supported yet by rmw_rustorb");
-  return nullptr;
-}
-
-rmw_ret_t
-rmw_destroy_service(rmw_node_t *, rmw_service_t *)
-{
-  NOT_YET(rmw_destroy_service)
-}
-
-rmw_ret_t
-rmw_take_request(const rmw_service_t *, rmw_service_info_t *, void *, bool *)
-{
-  NOT_YET(rmw_take_request)
-}
-
-rmw_ret_t
-rmw_send_response(const rmw_service_t *, rmw_request_id_t *, ResponsePointer)
-{
-  NOT_YET(rmw_send_response)
-}
-
-rmw_ret_t
-rmw_service_request_subscription_get_actual_qos(const rmw_service_t *, rmw_qos_profile_t *)
-{
-  NOT_YET(rmw_service_request_subscription_get_actual_qos)
-}
-
-rmw_ret_t
-rmw_service_response_publisher_get_actual_qos(const rmw_service_t *, rmw_qos_profile_t *)
-{
-  NOT_YET(rmw_service_response_publisher_get_actual_qos)
-}
-
-rmw_ret_t
-rmw_service_set_on_new_request_callback(rmw_service_t *, rmw_event_callback_t, const void *)
-{
-  NOT_YET(rmw_service_set_on_new_request_callback)
-}
-
-// ---- The servers and the clients of a service (since Lyrical) ----
-
-#ifdef RRMW_HAS_SERVICE_ENDPOINT_INFO
-rmw_ret_t
-rmw_get_clients_info_by_service(
-  const rmw_node_t *, rcutils_allocator_t *, const char *, bool,
-  rmw_service_endpoint_info_array_t *)
-{
-  NOT_YET(rmw_get_clients_info_by_service)
-}
-
-rmw_ret_t
-rmw_get_servers_info_by_service(
-  const rmw_node_t *, rcutils_allocator_t *, const char *, bool,
-  rmw_service_endpoint_info_array_t *)
-{
-  NOT_YET(rmw_get_servers_info_by_service)
-}
-#endif
-
 // ---- Not planned ----
 
 rmw_ret_t

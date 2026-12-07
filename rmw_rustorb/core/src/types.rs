@@ -769,7 +769,7 @@ pub(crate) mod tests {
         flag: bool,
         x: i16,
         d: f64,
-        name: Vec<u8>,
+        pub(crate) name: Vec<u8>,
         wide: Vec<u16>,
         arr: [u16; 3],
         seq: Vec<u32>,

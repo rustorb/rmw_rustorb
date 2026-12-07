@@ -18,8 +18,14 @@
 #include "rmw/qos_profiles.h"
 #include "rmw/rmw.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
+#include "rosidl_typesupport_cpp/service_type_support.hpp"
 
 #include "test_msgs/msg/strings.hpp"
+#include "test_msgs/srv/basic_types.hpp"
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+#include "rmw/get_service_endpoint_info.h"
+#endif
 
 namespace
 {
@@ -478,5 +484,171 @@ TEST_F(Rmw, graph) {
   EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
   EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
   ASSERT_EQ(rmw_count_publishers(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 0u);
+}
+
+TEST_F(Rmw, service) {
+  const rosidl_service_type_support_t * type =
+    rosidl_typesupport_cpp::get_service_type_support_handle<test_msgs::srv::BasicTypes>();
+  rmw_service_t * service = rmw_create_service(
+    node, type, "/ns/ask", &rmw_qos_profile_services_default);
+  ASSERT_NE(service, nullptr) << rmw_get_error_string().str;
+  rmw_client_t * client = rmw_create_client(
+    node, type, "/ns/ask", &rmw_qos_profile_services_default);
+  ASSERT_NE(client, nullptr) << rmw_get_error_string().str;
+  EXPECT_STREQ(service->service_name, "/ns/ask");
+  EXPECT_STREQ(client->service_name, "/ns/ask");
+
+  rmw_qos_profile_t qos = rmw_qos_profile_unknown;
+  ASSERT_EQ(rmw_client_request_publisher_get_actual_qos(client, &qos), RMW_RET_OK);
+  EXPECT_EQ(qos.reliability, RMW_QOS_POLICY_RELIABILITY_RELIABLE);
+  ASSERT_EQ(rmw_service_request_subscription_get_actual_qos(service, &qos), RMW_RET_OK);
+  EXPECT_EQ(qos.reliability, RMW_QOS_POLICY_RELIABILITY_RELIABLE);
+
+  bool available = false;
+  for (int i = 0; i < 500 && !available; ++i) {
+    ASSERT_EQ(rmw_service_server_is_available(node, client, &available), RMW_RET_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  ASSERT_TRUE(available);
+  size_t count = 0;
+  ASSERT_EQ(rmw_count_services(node, "/ns/ask", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 1u);
+  ASSERT_EQ(rmw_count_clients(node, "/ns/ask", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 1u);
+
+  // Nothing to take yet.
+  test_msgs::srv::BasicTypes::Request asked;
+  test_msgs::srv::BasicTypes::Response answered;
+  rmw_service_info_t info{};
+  bool taken = true;
+  ASSERT_EQ(rmw_take_request(service, &info, &asked, &taken), RMW_RET_OK);
+  EXPECT_FALSE(taken);
+  taken = true;
+  ASSERT_EQ(rmw_take_response(client, &info, &answered, &taken), RMW_RET_OK);
+  EXPECT_FALSE(taken);
+
+  // Two requests; the second is answered first, and each response says
+  // which request it answers.
+  test_msgs::srv::BasicTypes::Request request;
+  int64_t sequence[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    request.int32_value = 10 + i;
+    request.string_value = "ask";
+    ASSERT_EQ(rmw_send_request(client, &request, &sequence[i]), RMW_RET_OK) <<
+      rmw_get_error_string().str;
+  }
+  EXPECT_NE(sequence[0], sequence[1]);
+
+  rmw_wait_set_t * wait_set = rmw_create_wait_set(&context, 2);
+  ASSERT_NE(wait_set, nullptr);
+  rmw_request_id_t ids[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    taken = false;
+    for (int tries = 0; tries < 10 && !taken; ++tries) {
+      void * services[] = {service->data};
+      rmw_services_t waited{1, services};
+      rmw_time_t timeout{10, 0};
+      ASSERT_NE(
+        rmw_wait(nullptr, nullptr, &waited, nullptr, nullptr, wait_set, &timeout),
+        RMW_RET_ERROR) << rmw_get_error_string().str;
+      ASSERT_EQ(rmw_take_request(service, &info, &asked, &taken), RMW_RET_OK) <<
+        rmw_get_error_string().str;
+    }
+    ASSERT_TRUE(taken);
+    EXPECT_EQ(asked.int32_value, 10 + i);
+    EXPECT_EQ(asked.string_value, "ask");
+    EXPECT_EQ(info.request_id.sequence_number, sequence[i]);
+    EXPECT_GT(info.received_timestamp, 0);
+    ids[i] = info.request_id;
+  }
+  for (int i = 1; i >= 0; --i) {
+    test_msgs::srv::BasicTypes::Response response;
+    response.int32_value = 20 + i;
+    ASSERT_EQ(rmw_send_response(service, &ids[i], &response), RMW_RET_OK) <<
+      rmw_get_error_string().str;
+  }
+  int answers[2] = {};
+  for (int i = 0; i < 2; ++i) {
+    taken = false;
+    for (int tries = 0; tries < 10 && !taken; ++tries) {
+      void * clients[] = {client->data};
+      rmw_clients_t waited{1, clients};
+      rmw_time_t timeout{10, 0};
+      ASSERT_NE(
+        rmw_wait(nullptr, nullptr, nullptr, &waited, nullptr, wait_set, &timeout),
+        RMW_RET_ERROR) << rmw_get_error_string().str;
+      ASSERT_EQ(rmw_take_response(client, &info, &answered, &taken), RMW_RET_OK) <<
+        rmw_get_error_string().str;
+    }
+    ASSERT_TRUE(taken);
+    // In whatever order they are taken, each with its request.
+    const int which = info.request_id.sequence_number == sequence[0] ? 0 : 1;
+    EXPECT_EQ(info.request_id.sequence_number, sequence[which]);
+    EXPECT_EQ(answered.int32_value, 20 + which);
+    answers[which]++;
+  }
+  EXPECT_EQ(answers[0], 1);
+  EXPECT_EQ(answers[1], 1);
+  // With nothing left, a wait times out and empties the sets.
+  {
+    void * services[] = {service->data};
+    void * clients[] = {client->data};
+    rmw_services_t waited_services{1, services};
+    rmw_clients_t waited_clients{1, clients};
+    rmw_time_t timeout{0, 50000000};
+    EXPECT_EQ(
+      rmw_wait(
+        nullptr, nullptr, &waited_services, &waited_clients, nullptr, wait_set, &timeout),
+      RMW_RET_TIMEOUT);
+    EXPECT_EQ(services[0], nullptr);
+    EXPECT_EQ(clients[0], nullptr);
+  }
+  EXPECT_EQ(rmw_destroy_wait_set(wait_set), RMW_RET_OK);
+
+#if __has_include("rmw/get_service_endpoint_info.h")
+  // Who serves and who calls (since Lyrical): each with its reader and
+  // its writer.
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_gid_t client_gid{};
+  ASSERT_EQ(rmw_get_gid_for_client(client, &client_gid), RMW_RET_OK);
+  for (bool clients : {false, true}) {
+    rmw_service_endpoint_info_array_t endpoints =
+      rmw_get_zero_initialized_service_endpoint_info_array();
+    ASSERT_EQ(
+      (clients ? rmw_get_clients_info_by_service : rmw_get_servers_info_by_service)(
+        node, &allocator, "/ns/ask", false, &endpoints),
+      RMW_RET_OK) << rmw_get_error_string().str;
+    ASSERT_EQ(endpoints.size, 1u);
+    const rmw_service_endpoint_info_t & e = endpoints.info_array[0];
+    EXPECT_STREQ(e.node_name, "test_rmw");
+    EXPECT_STREQ(e.node_namespace, "/ns");
+    EXPECT_STREQ(e.service_type, "test_msgs/srv/BasicTypes");
+    const rosidl_type_hash_t * hash = type->get_type_hash_func(type);
+    EXPECT_EQ(e.service_type_hash.version, hash->version);
+    EXPECT_EQ(std::memcmp(e.service_type_hash.value, hash->value, sizeof(hash->value)), 0);
+    EXPECT_EQ(e.endpoint_type, clients ? RMW_ENDPOINT_CLIENT : RMW_ENDPOINT_SERVER);
+    ASSERT_EQ(e.endpoint_count, 2u);
+    EXPECT_NE(std::memcmp(e.endpoint_gids[0], e.endpoint_gids[1], RMW_GID_STORAGE_SIZE), 0);
+    if (clients) {
+      // The GID of a client is that of its writer, the second.
+      EXPECT_EQ(std::memcmp(e.endpoint_gids[1], client_gid.data, RMW_GID_STORAGE_SIZE), 0);
+    }
+    EXPECT_EQ(e.qos_profiles[0].reliability, RMW_QOS_POLICY_RELIABILITY_RELIABLE);
+    EXPECT_EQ(e.qos_profiles[1].history, RMW_QOS_POLICY_HISTORY_KEEP_LAST);
+    EXPECT_EQ(e.qos_profiles[1].depth, 10u);
+    EXPECT_EQ(rmw_service_endpoint_info_array_fini(&endpoints, &allocator), RMW_RET_OK);
+    // The names of DDS are not those of a service.
+    EXPECT_EQ(
+      (clients ? rmw_get_clients_info_by_service : rmw_get_servers_info_by_service)(
+        node, &allocator, "/ns/ask", true, &endpoints),
+      RMW_RET_INVALID_ARGUMENT);
+    rmw_reset_error();
+  }
+#endif
+
+  EXPECT_EQ(rmw_destroy_client(node, client), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_service(node, service), RMW_RET_OK);
+  ASSERT_EQ(rmw_count_services(node, "/ns/ask", &count), RMW_RET_OK);
   EXPECT_EQ(count, 0u);
 }

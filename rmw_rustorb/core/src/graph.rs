@@ -11,7 +11,10 @@ use std::time::Duration;
 
 use rustorb_dds::{DurabilityKind, LivelinessKind, ReliabilityKind};
 use rustorb_dds_ros2::graph::NamesAndTypes;
-use rustorb_dds_ros2::{EndpointQos, Graph, GraphEndpoint, GraphHistory};
+use rustorb_dds_ros2::names::service_to_dds;
+use rustorb_dds_ros2::{EndpointQos, Graph, GraphEndpoint, GraphHistory, TypeHash};
+
+use crate::services::SERVICE_TYPE_HASH_KEY;
 
 use crate::entities::{INFINITE, Qos};
 
@@ -310,6 +313,73 @@ pub fn count(graph: &Graph, kind: Kind, full_name: &str) -> usize {
     }
 }
 
+fn endpoint(e: &GraphEndpoint, type_name: &str) -> Endpoint {
+    let (namespace, name) = match &e.node {
+        Some((namespace, name)) => (namespace.as_str(), name.as_str()),
+        None => (NODE_NAMESPACE_UNKNOWN, NODE_NAME_UNKNOWN),
+    };
+    Endpoint {
+        node_name: c(name),
+        node_namespace: c(namespace),
+        type_name: c(type_name),
+        hash: e.user_data().type_hash().map(|h| (h.version, h.value)),
+        gid: e.gid,
+        qos: e.qos,
+    }
+}
+
+/// The clients (or the servers) of the ROS 2 service `service`: two
+/// endpoints for each, its reader and then its writer, with the type of
+/// the service (`pkg/srv/Name`) and, when they announce it, its hash.
+///
+/// A client is the writer of a request topic and the reader of the
+/// reply topic of the same node of the same participant (a server the
+/// other way); when a node has several of a service, they are paired
+/// in the order of their GIDs. An endpoint without its other half (not
+/// discovered yet) is left out.
+pub fn service_endpoints(graph: &Graph, clients: bool, service: &str) -> Endpoints {
+    let Ok((_, reply_topic)) = service_to_dds(service) else {
+        return Endpoints::default();
+    };
+    let mut requests = if clients {
+        graph.clients(service)
+    } else {
+        graph.services(service)
+    };
+    requests.sort_by_key(|e| e.gid);
+    // The writers of the replies are the servers'.
+    let mut replies = graph.dds_endpoints(&reply_topic, !clients);
+    replies.sort_by_key(|e| e.gid);
+    let mut out = Vec::new();
+    for request in requests {
+        let other = replies
+            .iter()
+            .position(|r| r.gid[..12] == request.gid[..12] && r.node == request.node);
+        let Some(other) = other else {
+            continue;
+        };
+        let reply = replies.remove(other);
+        let type_name = request.ros_type();
+        let (reader, writer) = if clients {
+            (reply, request)
+        } else {
+            (request, reply)
+        };
+        for e in [reader, writer] {
+            let mut e2 = endpoint(e, &type_name);
+            // Not the hash of its request or response: that of the
+            // service, when it says it.
+            e2.hash = e
+                .user_data()
+                .get(SERVICE_TYPE_HASH_KEY)
+                .and_then(TypeHash::parse)
+                .map(|h| (h.version, h.value));
+            out.push(e2);
+        }
+    }
+    Endpoints(out)
+}
+
 /// The publishers (`writers`) or the subscriptions of a topic: of the
 /// ROS 2 topic `topic` (`/chatter`), or with `no_mangle` of the DDS
 /// topic of that name, with the types as DDS names them.
@@ -325,22 +395,12 @@ pub fn endpoints(graph: &Graph, writers: bool, topic: &str, no_mangle: bool) -> 
         found
             .into_iter()
             .map(|e| {
-                let (namespace, name) = match &e.node {
-                    Some((namespace, name)) => (namespace.as_str(), name.as_str()),
-                    None => (NODE_NAMESPACE_UNKNOWN, NODE_NAME_UNKNOWN),
+                let type_name = if no_mangle {
+                    e.dds_type.clone()
+                } else {
+                    e.ros_type()
                 };
-                Endpoint {
-                    node_name: c(name),
-                    node_namespace: c(namespace),
-                    type_name: if no_mangle {
-                        c(&e.dds_type)
-                    } else {
-                        c(&e.ros_type())
-                    },
-                    hash: e.user_data().type_hash().map(|h| (h.version, h.value)),
-                    gid: e.gid,
-                    qos: e.qos,
-                }
+                endpoint(e, &type_name)
             })
             .collect(),
     )

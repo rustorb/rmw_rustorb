@@ -47,6 +47,7 @@ add_library(${PROJECT_NAME} SHARED
   src/publisher.cpp
   src/qos.cpp
   src/serialize.cpp
+  src/service.cpp
   src/subscription.cpp
   src/typesupport.cpp
   src/wait.cpp
@@ -147,6 +148,40 @@ if(BUILD_TESTING)
       GENERATE_RESULT_FOR_RETURN_CODE_ZERO
       APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
       TIMEOUT 180
+    )
+  endforeach()
+
+  # A server and a caller with rclcpp, nodes with their default services
+  # (parameters, type description), in the same pairings.
+  add_executable(service test/service.cpp)
+  target_link_libraries(service rclcpp::rclcpp ${test_msgs_TARGETS})
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 server)
+    list(GET pair 1 caller)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(service_${server}_called_by_${caller}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/service.sh"
+        "$<TARGET_FILE:service>" ${server} ${caller} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 240
+    )
+  endforeach()
+
+  # An action server with rclpy and `ros2 action send_goal`, in the same
+  # pairings: the three services and the two topics of an action.
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 server)
+    list(GET pair 1 client)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(action_${server}_sent_a_goal_by_${client}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/action.sh"
+        "${CMAKE_CURRENT_SOURCE_DIR}/test/fibonacci.py" ${server} ${client} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 240
     )
   endforeach()
 endif()

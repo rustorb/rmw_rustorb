@@ -113,6 +113,8 @@ typedef struct rrmw_context rrmw_context;
 typedef struct rrmw_node rrmw_node;
 typedef struct rrmw_publisher rrmw_publisher;
 typedef struct rrmw_subscription rrmw_subscription;
+typedef struct rrmw_client rrmw_client;
+typedef struct rrmw_service rrmw_service;
 typedef struct rrmw_guard rrmw_guard;
 typedef struct rrmw_wait_set rrmw_wait_set;
 
@@ -193,15 +195,67 @@ void rrmw_guard_trigger(const rrmw_guard * guard);
 
 rrmw_wait_set * rrmw_wait_set_new(void);
 void rrmw_wait_set_free(rrmw_wait_set * wait_set);
-/// Waits until a subscription has a message or a guard condition is
-/// triggered, at most timeout_ns. On return the entries that are not
-/// ready are NULL, and the guard conditions left are not triggered any
-/// more. 1: something is ready; 0: nothing; -1: an error.
+/// Waits until a subscription has a message, a service a request, a
+/// client a response or a guard condition is triggered, at most
+/// timeout_ns. On return the entries that are not ready are NULL, and the
+/// guard conditions left are not triggered any more. 1: something is
+/// ready; 0: nothing; -1: an error.
 int32_t rrmw_wait(
   const rrmw_wait_set * wait_set,
   const rrmw_subscription ** subscriptions, size_t subscription_count,
   const rrmw_guard ** guards, size_t guard_count,
+  const rrmw_service ** services, size_t service_count,
+  const rrmw_client ** clients, size_t client_count,
   uint64_t timeout_ns);
+
+// ---- Services and clients (core/src/services.rs) ----
+
+/// What is known of a request or a response taken. The times are in
+/// nanoseconds since the epoch.
+typedef struct rrmw_service_info
+{
+  int64_t source_timestamp;
+  int64_t received_timestamp;
+  /// Of the request (for a response: of the request it answers).
+  int64_t sequence_number;
+  /// Who asked: what a response must name.
+  uint8_t writer_guid[16];
+} rrmw_service_info;
+
+/// A client of the service `service` (a fully qualified ROS name).
+/// service_hash is NULL or 33 octets, the version of the type hash of
+/// the service and its value, which its endpoints then announce.
+rrmw_client * rrmw_client_new(
+  const rrmw_node * node, const rrmw_type * request, const rrmw_type * response,
+  const char * service, const rrmw_qos * qos, const uint8_t * service_hash);
+void rrmw_client_free(rrmw_client * client);
+void rrmw_client_gid(const rrmw_client * client, uint8_t * gid);
+bool rrmw_client_server_available(const rrmw_client * client);
+bool rrmw_client_send(
+  const rrmw_client * client, const void * message, int64_t * sequence_number);
+/// 1: a response was taken (info, when not NULL, is filled); 0: there is
+/// none; -1: an error.
+int32_t rrmw_client_take(
+  const rrmw_client * client, void * message, rrmw_service_info * info);
+void rrmw_client_set_callback(
+  const rrmw_client * client,
+  void (* callback)(const void * user_data, size_t count), const void * user_data);
+
+rrmw_service * rrmw_service_new(
+  const rrmw_node * node, const rrmw_type * request, const rrmw_type * response,
+  const char * service, const rrmw_qos * qos, const uint8_t * service_hash);
+void rrmw_service_free(rrmw_service * service);
+/// As rrmw_client_take, for a request.
+int32_t rrmw_service_take(
+  const rrmw_service * service, void * message, rrmw_service_info * info);
+/// Sends a response to the request taken with writer_guid (16 octets) and
+/// sequence_number.
+bool rrmw_service_send(
+  const rrmw_service * service, const uint8_t * writer_guid, int64_t sequence_number,
+  const void * message);
+void rrmw_service_set_callback(
+  const rrmw_service * service,
+  void (* callback)(const void * user_data, size_t count), const void * user_data);
 
 // ---- The graph (core/src/graph.rs) ----
 
@@ -283,6 +337,11 @@ void rrmw_rows_free(rrmw_rows * rows);
 /// read.
 rrmw_endpoints * rrmw_endpoints_of(
   const rrmw_context * context, bool writers, const char * topic, bool no_mangle);
+/// The clients (or the servers) of a ROS service: two endpoints for
+/// each, its reader and then its writer, with the type of the service.
+/// NULL when the graph cannot be read.
+rrmw_endpoints * rrmw_service_endpoints_of(
+  const rrmw_context * context, bool clients, const char * service);
 size_t rrmw_endpoints_len(const rrmw_endpoints * endpoints);
 bool rrmw_endpoints_get(
   const rrmw_endpoints * endpoints, size_t index, rrmw_endpoint_info * info);

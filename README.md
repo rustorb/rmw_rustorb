@@ -3,13 +3,14 @@
 The ROS 2 middleware interface (rmw) implemented with
 [rustorb-dds](https://github.com/rustorb/rustorb-dds), a DDS written in Rust.
 
-**Status: publishers and subscriptions work; the rest is to come.** A
-talker and a listener written with rclcpp exchange messages with
-rmw_rustorb on both sides, and with rmw_fastrtps_cpp on either side. There
-are no services or clients yet, so a node must be made without them (no
-parameter services, no type description service), and the `ros2` command
-line tools, which make nodes with services, do not run with it yet. The
-plan and the progress are in
+**Status: topics, services and actions work; QoS events are to come.**
+Nodes written with rclcpp and rclpy, as they are made by default (with
+their parameter services and their type description service), talk to each
+other with rmw_rustorb on both sides and with rmw_fastrtps_cpp on either
+side: topics, services, parameters and actions. The `ros2` command line
+tools run with it (`ros2 topic`, `service`, `param`, `node`, `action`).
+rclcpp on Lyrical warns once per node that events are not supported yet.
+The plan and the progress are in
 [rustorb/rustorb-dds#157](https://github.com/rustorb/rustorb-dds/issues/157).
 
 | | |
@@ -18,8 +19,8 @@ plan and the progress are in
 | Publishers, subscriptions | yes: messages and serialized messages, QoS (reliability, durability, history, deadline, lifespan, liveliness) |
 | Wait sets, guard conditions | yes; the callback for new messages too |
 | Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
-| Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition. Not yet: the servers and clients of a service (`rmw_get_servers_info_by_service`, Lyrical) |
-| Services, clients | not yet |
+| Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic and who serves and calls a service (Lyrical) with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition |
+| Services, clients | yes: requests and responses with their sequence numbers and timestamps, `rmw_service_server_is_available`, the callbacks for new requests and responses; and so parameters and actions |
 | Events (QoS events, matched) | not yet |
 | Content filters | no: every message is given, and rcl is told |
 | Loaned messages, network flow endpoints, dynamic messages | no |
@@ -55,18 +56,17 @@ colcon build
 colcon test   # needs test_msgs (ros-jazzy-test-msgs)
 ```
 
-A node without services, with rclcpp:
+Then, with any ROS 2 program:
 
-```cpp
-auto node = std::make_shared<rclcpp::Node>(
-  "talker",
-  rclcpp::NodeOptions()
-  .start_parameter_services(false)
-  .start_parameter_event_publisher(false)
-  .parameter_overrides({{"start_type_description_service", false}}));
+```sh
 source install/setup.bash
 export RMW_IMPLEMENTATION=rmw_rustorb
+ros2 node list
 ```
+
+Requests sent faster than they are served are kept up to the depth of the
+QoS of the service (10 by default), as with the other rmw implementations
+on DDS: beyond it the oldest may be dropped.
 
 ## How it is written
 

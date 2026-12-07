@@ -13,6 +13,7 @@ use crate::entities::{
     SubscriptionEntity, WaitSetEntity,
 };
 use crate::graph::{self, EndpointInfo, Endpoints, Kind, Rows};
+use crate::services::{ClientEntity, ServiceEntity, ServiceInfo};
 use crate::types::{MessageType, TypeDesc};
 
 thread_local! {
@@ -523,8 +524,9 @@ pub unsafe extern "C" fn rrmw_wait_set_free(wait_set: *mut WaitSetEntity) {
     unsafe { unbox(wait_set) }
 }
 
-/// Waits until one of the subscriptions has a message or one of the
-/// guard conditions is triggered, at most `timeout_ns` nanoseconds
+/// Waits until one of the subscriptions has a message, one of the
+/// services a request, one of the clients a response or one of the guard
+/// conditions is triggered, at most `timeout_ns` nanoseconds
 /// (`UINT64_MAX`: without end). On return the entries that are not
 /// ready are null, and the guard conditions left are no longer
 /// triggered. 1 when something is ready, 0 when nothing is, -1 for an
@@ -541,6 +543,10 @@ pub unsafe extern "C" fn rrmw_wait(
     subscription_count: usize,
     guards: *mut *const Guard,
     guard_count: usize,
+    services: *mut *const ServiceEntity,
+    service_count: usize,
+    clients: *mut *const ClientEntity,
+    client_count: usize,
     timeout_ns: u64,
 ) -> i32 {
     unsafe fn entries<'a, T>(p: *mut *const T, n: usize) -> &'a mut [*const T] {
@@ -550,31 +556,274 @@ pub unsafe extern "C" fn rrmw_wait(
             unsafe { std::slice::from_raw_parts_mut(p, n) }
         }
     }
+    fn refs<'a, T>(entries: &[*const T]) -> Vec<Option<&'a T>> {
+        entries.iter().map(|p| unsafe { p.as_ref() }).collect()
+    }
+    fn clear<T>(entries: &mut [*const T], ready: &[Option<&T>]) {
+        for (p, r) in entries.iter_mut().zip(ready) {
+            if r.is_none() {
+                *p = std::ptr::null();
+            }
+        }
+    }
     let subscriptions = unsafe { entries(subscriptions, subscription_count) };
     let guards = unsafe { entries(guards, guard_count) };
-    let mut s: Vec<Option<&SubscriptionEntity>> = subscriptions
-        .iter()
-        .map(|p| unsafe { p.as_ref() })
-        .collect();
-    let mut g: Vec<Option<&Guard>> = guards.iter().map(|p| unsafe { p.as_ref() }).collect();
-    let ready = match unsafe { &*wait_set }.wait(&mut s, &mut g, timeout(timeout_ns)) {
-        Ok(ready) => ready,
+    let services = unsafe { entries(services, service_count) };
+    let clients = unsafe { entries(clients, client_count) };
+    let (mut s, mut g) = (refs(subscriptions), refs(guards));
+    let (mut sv, mut c) = (refs(services), refs(clients));
+    let ready =
+        match unsafe { &*wait_set }.wait(&mut s, &mut g, &mut sv, &mut c, timeout(timeout_ns)) {
+            Ok(ready) => ready,
+            Err(e) => {
+                set_error(e);
+                return -1;
+            }
+        };
+    clear(subscriptions, &s);
+    clear(guards, &g);
+    clear(services, &sv);
+    clear(clients, &c);
+    i32::from(ready)
+}
+
+// ---- Services and clients ----
+
+/// The type hash of a service at `hash`: its version and then its 32
+/// octets. None when `hash` is null or the version 0.
+unsafe fn service_hash_at(hash: *const u8) -> Option<rustorb_dds_ros2::TypeHash> {
+    if hash.is_null() {
+        return None;
+    }
+    let octets = unsafe { std::slice::from_raw_parts(hash, 33) };
+    (octets[0] != 0).then(|| rustorb_dds_ros2::TypeHash {
+        version: octets[0],
+        value: octets[1..].try_into().expect("32 octets"),
+    })
+}
+
+/// A client of the service `service` (a fully qualified ROS name), whose
+/// requests are of `request` and responses of `response`. Null when it
+/// cannot be made.
+///
+/// # Safety
+///
+/// `node` must be a node, the types types of [`rrmw_type_new`],
+/// `service` a C string, `qos` a QoS, `service_hash` null or 33 octets
+/// (the version of the type hash of the service and its value), which
+/// are then announced.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_new(
+    node: *const Node,
+    request: *const MessageType,
+    response: *const MessageType,
+    service: *const c_char,
+    qos: *const Qos,
+    service_hash: *const u8,
+) -> *mut ClientEntity {
+    boxed(ClientEntity::new(
+        unsafe { &*node },
+        unsafe { shared(request) },
+        unsafe { shared(response) },
+        &unsafe { text(service) },
+        unsafe { &*qos },
+        unsafe { service_hash_at(service_hash) },
+    ))
+}
+
+/// Frees a client of [`rrmw_client_new`].
+///
+/// # Safety
+///
+/// `client` must come from [`rrmw_client_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_free(client: *mut ClientEntity) {
+    unsafe { unbox(client) }
+}
+
+/// Writes the 16 octets of the GID of the client to `gid`.
+///
+/// # Safety
+///
+/// `client` must be a client, `gid` have room for 16 octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_gid(client: *const ClientEntity, gid: *mut u8) {
+    let g = unsafe { &*client }.gid();
+    unsafe { std::ptr::copy_nonoverlapping(g.as_ptr(), gid, 16) };
+}
+
+/// Whether a service is there to answer the client.
+///
+/// # Safety
+///
+/// `client` must be a client.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_server_available(client: *const ClientEntity) -> bool {
+    unsafe { &*client }.server_available()
+}
+
+/// Sends the request at `message`, and writes its sequence number to
+/// `sequence_number`.
+///
+/// # Safety
+///
+/// `client` must be a client, `message` a valid request of its service,
+/// `sequence_number` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_send(
+    client: *const ClientEntity,
+    message: *const c_void,
+    sequence_number: *mut i64,
+) -> bool {
+    match unsafe { (*client).send_request(message) } {
+        Ok(n) => {
+            unsafe { *sequence_number = n };
+            true
+        }
         Err(e) => {
             set_error(e);
-            return -1;
-        }
-    };
-    for (p, s) in subscriptions.iter_mut().zip(&s) {
-        if s.is_none() {
-            *p = std::ptr::null();
+            false
         }
     }
-    for (p, g) in guards.iter_mut().zip(&g) {
-        if g.is_none() {
-            *p = std::ptr::null();
+}
+
+fn taken(result: Result<Option<ServiceInfo>, crate::types::Error>, info: *mut ServiceInfo) -> i32 {
+    match result {
+        Ok(Some(i)) => {
+            if !info.is_null() {
+                unsafe { info.write(i) };
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
         }
     }
-    i32::from(ready)
+}
+
+/// Takes the next response into the message at `message`: 1 when one was
+/// taken (`info`, when not null, is filled), 0 when there is none, -1 for
+/// an error.
+///
+/// # Safety
+///
+/// `client` must be a client, `message` a valid, initialized response of
+/// its service, `info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_take(
+    client: *const ClientEntity,
+    message: *mut c_void,
+    info: *mut ServiceInfo,
+) -> i32 {
+    taken(unsafe { (*client).take_response(message) }, info)
+}
+
+/// Sets, or with a null `callback` removes, the function called (from a
+/// thread of the middleware) when responses arrive.
+///
+/// # Safety
+///
+/// As [`rrmw_subscription_set_callback`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_client_set_callback(
+    client: *const ClientEntity,
+    callback: Option<NewMessageCallback>,
+    user_data: *const c_void,
+) {
+    unsafe { &*client }.set_callback(callback.map(|f| (f, user_data)));
+}
+
+/// The service `service` (a fully qualified ROS name). Null when it
+/// cannot be made.
+///
+/// # Safety
+///
+/// As [`rrmw_client_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_new(
+    node: *const Node,
+    request: *const MessageType,
+    response: *const MessageType,
+    service: *const c_char,
+    qos: *const Qos,
+    service_hash: *const u8,
+) -> *mut ServiceEntity {
+    boxed(ServiceEntity::new(
+        unsafe { &*node },
+        unsafe { shared(request) },
+        unsafe { shared(response) },
+        &unsafe { text(service) },
+        unsafe { &*qos },
+        unsafe { service_hash_at(service_hash) },
+    ))
+}
+
+/// Frees a service of [`rrmw_service_new`].
+///
+/// # Safety
+///
+/// `service` must come from [`rrmw_service_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_free(service: *mut ServiceEntity) {
+    unsafe { unbox(service) }
+}
+
+/// Takes the next request into the message at `message`, as
+/// [`rrmw_client_take`] a response. `info` tells who asked.
+///
+/// # Safety
+///
+/// `service` must be a service, `message` a valid, initialized request
+/// of it, `info` null or writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_take(
+    service: *const ServiceEntity,
+    message: *mut c_void,
+    info: *mut ServiceInfo,
+) -> i32 {
+    taken(unsafe { (*service).take_request(message) }, info)
+}
+
+/// Sends the response at `message` to the request taken with
+/// `writer_guid` (16 octets) and `sequence_number`.
+///
+/// # Safety
+///
+/// `service` must be a service, `writer_guid` point to 16 octets,
+/// `message` be a valid response of the service.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_send(
+    service: *const ServiceEntity,
+    writer_guid: *const u8,
+    sequence_number: i64,
+    message: *const c_void,
+) -> bool {
+    let mut guid = [0u8; 16];
+    unsafe { std::ptr::copy_nonoverlapping(writer_guid, guid.as_mut_ptr(), 16) };
+    match unsafe { (*service).send_response(guid, sequence_number, message) } {
+        Ok(()) => true,
+        Err(e) => {
+            set_error(e);
+            false
+        }
+    }
+}
+
+/// Sets, or with a null `callback` removes, the function called (from a
+/// thread of the middleware) when requests arrive.
+///
+/// # Safety
+///
+/// As [`rrmw_subscription_set_callback`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_set_callback(
+    service: *const ServiceEntity,
+    callback: Option<NewMessageCallback>,
+    user_data: *const c_void,
+) {
+    unsafe { &*service }.set_callback(callback.map(|f| (f, user_data)));
 }
 
 // ---- The graph ----
@@ -736,6 +985,27 @@ pub unsafe extern "C" fn rrmw_endpoints_of(
             &unsafe { text(topic) },
             no_mangle,
         ))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The clients (or the servers) of the ROS service `service`: for each
+/// its reader and then its writer, with the type of the service. Null
+/// when the graph cannot be read.
+///
+/// # Safety
+///
+/// `ctx` must be a context, `service` a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_service_endpoints_of(
+    ctx: *const Context,
+    clients: bool,
+    service: *const c_char,
+) -> *mut Endpoints {
+    match unsafe { graph_of(ctx) } {
+        Some(g) => Box::into_raw(Box::new(graph::service_endpoints(&g, clients, &unsafe {
+            text(service)
+        }))),
         None => std::ptr::null_mut(),
     }
 }

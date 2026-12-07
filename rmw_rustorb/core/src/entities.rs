@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustorb_dds::{
     DataReader, DataReaderQos, DataWriter, DataWriterQos, DurabilityKind, GuardCondition,
@@ -19,13 +19,10 @@ use rustorb_dds::{
 use rustorb_dds_ros2::node::Registration;
 use rustorb_dds_ros2::{Graph, RosParticipant, TypeHash, TypeLibrary, UserData};
 
+use crate::services::{ClientEntity, ServiceEntity};
 use crate::types::{Error, MessageType};
 
 type Result<T> = std::result::Result<T, Error>;
-
-fn error<T>(what: impl std::fmt::Display) -> Result<T> {
-    Err(Error(what.to_string()))
-}
 
 impl From<rustorb_dds::Error> for Error {
     fn from(e: rustorb_dds::Error) -> Self {
@@ -70,7 +67,7 @@ fn duration(ns: u64) -> Option<Duration> {
 }
 
 impl Qos {
-    fn reliability(&self) -> Reliability {
+    pub(crate) fn reliability(&self) -> Reliability {
         if self.reliable {
             Reliability::reliable()
         } else {
@@ -78,7 +75,7 @@ impl Qos {
         }
     }
 
-    fn durability(&self) -> DurabilityKind {
+    pub(crate) fn durability(&self) -> DurabilityKind {
         if self.transient_local {
             DurabilityKind::TransientLocal
         } else {
@@ -86,7 +83,7 @@ impl Qos {
         }
     }
 
-    fn history(&self) -> History {
+    pub(crate) fn history(&self) -> History {
         if self.keep_all {
             History::KeepAll
         } else {
@@ -94,7 +91,7 @@ impl Qos {
         }
     }
 
-    fn liveliness(&self) -> Liveliness {
+    pub(crate) fn liveliness(&self) -> Liveliness {
         Liveliness {
             kind: if self.manual_liveliness {
                 LivelinessKind::ManualByTopic
@@ -109,7 +106,7 @@ impl Qos {
 /// A context: a DDS participant, which ROS 2 sees as a participant of
 /// ROS 2 nodes.
 pub struct Context {
-    participant: RosParticipant,
+    pub(crate) participant: RosParticipant,
     publisher: Publisher,
     subscriber: Subscriber,
     graph: Guard,
@@ -159,18 +156,13 @@ impl Context {
         if let Some(t) = types.get(&name) {
             return Ok(t.clone());
         }
-        if ty.interface() != "msg" {
-            return error(format!(
-                "{name}: only messages (pkg/msg/Name) can be used yet"
-            ));
-        }
         let mut definitions = BTreeMap::new();
         ty.definitions(&mut definitions);
         let mut library = TypeLibrary::new();
         for (n, text) in &definitions {
             library.add_text(n, text)?;
         }
-        let made = library.message(&name)?;
+        let made = library.part(&name)?;
         types.insert(name, made.clone());
         Ok(made)
     }
@@ -178,8 +170,8 @@ impl Context {
 
 /// A node.
 pub struct Node {
-    ctx: Arc<Context>,
-    node: rustorb_dds_ros2::Node,
+    pub(crate) ctx: Arc<Context>,
+    pub(crate) node: rustorb_dds_ros2::Node,
 }
 
 impl Node {
@@ -193,7 +185,10 @@ impl Node {
 
     /// What a publisher or a subscription of `ty` on `dds_topic` needs:
     /// the DDS type, its name, and the USER_DATA (the type hash).
-    fn endpoint(&self, ty: &MessageType) -> Result<(rustorb_dds_ros2::MessageType, Vec<u8>)> {
+    pub(crate) fn endpoint(
+        &self,
+        ty: &MessageType,
+    ) -> Result<(rustorb_dds_ros2::MessageType, Vec<u8>)> {
         let dds = self.ctx.dds_type(ty)?;
         let mut user_data = UserData::new();
         if let Some((version, value)) = ty.hash() {
@@ -310,7 +305,7 @@ pub struct MessageInfo {
     pub publisher_gid: [u8; 16],
 }
 
-fn nanoseconds(t: Time) -> i64 {
+pub(crate) fn nanoseconds(t: Time) -> i64 {
     // The fraction is in units of 2^-32 s (DDSI-RTPS 2.5, 9.3.2.1).
     i64::from(t.seconds) * 1_000_000_000 + ((u64::from(t.fraction) * 1_000_000_000) >> 32) as i64
 }
@@ -320,10 +315,10 @@ fn nanoseconds(t: Time) -> i64 {
 pub type NewMessageCallback = unsafe extern "C" fn(user_data: *const c_void, count: usize);
 
 #[derive(Default)]
-struct Listener {
-    callback: Option<(NewMessageCallback, usize)>,
+pub(crate) struct Listener {
+    pub(crate) callback: Option<(NewMessageCallback, usize)>,
     /// The arrivals since there was a callback.
-    unread: usize,
+    pub(crate) unread: usize,
 }
 
 /// A subscription: a DDS reader of serialized messages.
@@ -470,6 +465,10 @@ impl Guard {
     }
 }
 
+/// How often a wait looks again at the services that keep requests back
+/// until their client's reply reader is matched.
+const HELD_PERIOD: Duration = Duration::from_millis(20);
+
 /// A wait set.
 #[derive(Debug, Default)]
 pub struct WaitSetEntity {
@@ -482,14 +481,17 @@ impl WaitSetEntity {
         WaitSetEntity::default()
     }
 
-    /// Waits until a subscription has a message or a guard condition is
-    /// triggered, or `timeout` passes (`None`: without end). Then each
-    /// entry that is not ready is set to `None`; a guard condition that
-    /// is, is no longer triggered. False when nothing is ready.
+    /// Waits until a subscription has a message, a service a request, a
+    /// client a response or a guard condition is triggered, or `timeout`
+    /// passes (`None`: without end). Then each entry that is not ready
+    /// is set to `None`; a guard condition that is, is no longer
+    /// triggered. False when nothing is ready.
     pub fn wait(
         &self,
         subscriptions: &mut [Option<&SubscriptionEntity>],
         guards: &mut [Option<&Guard>],
+        services: &mut [Option<&ServiceEntity>],
+        clients: &mut [Option<&ClientEntity>],
         timeout: Option<Duration>,
     ) -> Result<bool> {
         for s in subscriptions.iter().flatten() {
@@ -498,7 +500,49 @@ impl WaitSetEntity {
         for g in guards.iter().flatten() {
             self.wait_set.attach_condition(&g.0)?;
         }
-        let waited = self.wait_set.wait(timeout.unwrap_or(Duration::MAX));
+        for s in services.iter().flatten() {
+            self.wait_set.attach_condition(&s.condition)?;
+        }
+        for c in clients.iter().flatten() {
+            self.wait_set.attach_condition(&c.condition)?;
+        }
+        let end = timeout.and_then(|t| Instant::now().checked_add(t));
+        let waited = loop {
+            // What a service or a client can give is what it has taken
+            // from DDS, not what its reader holds.
+            let mut taken = false;
+            let mut held = false;
+            for s in services.iter().flatten() {
+                taken |= s.pump()?;
+                held |= s.holds_requests();
+            }
+            for c in clients.iter().flatten() {
+                taken |= c.pump()?;
+            }
+            if taken {
+                // Ready already: only see what else is.
+                break self.wait_set.wait(Duration::ZERO);
+            }
+            let left = end.map_or(Duration::MAX, |e| {
+                e.saturating_duration_since(Instant::now())
+            });
+            // Nothing tells when a request kept back can be given: look
+            // again after a while.
+            let slice = if held { left.min(HELD_PERIOD) } else { left };
+            let waited = self.wait_set.wait(slice);
+            if matches!(&waited, Err(e) if !matches!(e, rustorb_dds::Error::Timeout)) {
+                break waited;
+            }
+            let other = subscriptions
+                .iter()
+                .flatten()
+                .any(|s| s.condition.trigger_value())
+                || guards.iter().flatten().any(|g| g.0.trigger_value());
+            if other || end.is_some_and(|e| Instant::now() >= e) {
+                break waited;
+            }
+            // Woken for a service or a client, or to look again.
+        };
         for c in self.wait_set.conditions() {
             let _ = self.wait_set.detach_condition(c);
         }
@@ -507,6 +551,20 @@ impl WaitSetEntity {
             Err(e) => return Err(e.into()),
         }
         let mut ready = false;
+        for s in services.iter_mut() {
+            if s.map(|s| s.pump()).transpose()?.unwrap_or(false) {
+                ready = true;
+            } else {
+                *s = None;
+            }
+        }
+        for c in clients.iter_mut() {
+            if c.map(|c| c.pump()).transpose()?.unwrap_or(false) {
+                ready = true;
+            } else {
+                *c = None;
+            }
+        }
         for s in subscriptions.iter_mut() {
             if s.is_some_and(|s| s.condition.trigger_value()) {
                 ready = true;
@@ -534,7 +592,6 @@ impl WaitSetEntity {
 mod tests {
     use super::*;
     use crate::types::tests::{Outer, outer_type, sample};
-    use std::time::Instant;
 
     const QOS: Qos = Qos {
         reliable: true,
@@ -576,7 +633,13 @@ mod tests {
 
         let wait_set = WaitSetEntity::new();
         let none = wait_set
-            .wait(&mut [Some(&subscription)], &mut [], Some(Duration::ZERO))
+            .wait(
+                &mut [Some(&subscription)],
+                &mut [],
+                &mut [],
+                &mut [],
+                Some(Duration::ZERO),
+            )
             .unwrap();
         assert!(!none);
 
@@ -584,7 +647,13 @@ mod tests {
         unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
         let mut subscriptions = [Some(&subscription)];
         let ready = wait_set
-            .wait(&mut subscriptions, &mut [], Some(Duration::from_secs(20)))
+            .wait(
+                &mut subscriptions,
+                &mut [],
+                &mut [],
+                &mut [],
+                Some(Duration::from_secs(20)),
+            )
             .unwrap();
         assert!(ready && subscriptions[0].is_some());
 
@@ -681,6 +750,107 @@ mod tests {
     }
 
     #[test]
+    fn a_client_asks_and_a_service_answers() {
+        use crate::services::{ClientEntity, ServiceEntity};
+        // Any two types do for a request and a response.
+        let ty = outer_type();
+        let a = Context::new(domain(3), "").unwrap();
+        let b = Context::new(domain(3), "").unwrap();
+        let server = Node::new(&a, "server", "/").unwrap();
+        let asker = Node::new(&b, "asker", "/").unwrap();
+        let service =
+            ServiceEntity::new(&server, ty.clone(), ty.clone(), "/ask", &QOS, None).unwrap();
+        let client = ClientEntity::new(&asker, ty.clone(), ty.clone(), "/ask", &QOS, None).unwrap();
+        until("service", || client.server_available());
+
+        let wait_set = WaitSetEntity::new();
+        let nothing = wait_set
+            .wait(
+                &mut [],
+                &mut [],
+                &mut [Some(&service)],
+                &mut [Some(&client)],
+                Some(Duration::from_millis(30)),
+            )
+            .unwrap();
+        assert!(!nothing);
+
+        let mut request = sample();
+        let first = unsafe { client.send_request((&raw const request).cast()) }.unwrap();
+        request.name = b"again".to_vec();
+        let second = unsafe { client.send_request((&raw const request).cast()) }.unwrap();
+        assert_eq!(second, first + 1);
+
+        for (sequence, name) in [(first, b"hi".to_vec()), (second, b"again".to_vec())] {
+            let mut services = [Some(&service)];
+            let ready = wait_set
+                .wait(
+                    &mut [],
+                    &mut [],
+                    &mut services,
+                    &mut [],
+                    Some(Duration::from_secs(20)),
+                )
+                .unwrap();
+            assert!(ready && services[0].is_some());
+            let mut taken = Outer::default();
+            let info = unsafe { service.take_request((&raw mut taken).cast()) }
+                .unwrap()
+                .expect("a request");
+            assert_eq!(taken.name, name);
+            assert_eq!(info.sequence_number, sequence);
+            assert!(info.source_timestamp > 0 && info.received_timestamp > 0);
+            // The response says which request it answers.
+            taken.name.extend_from_slice(b" back");
+            unsafe {
+                service.send_response(
+                    info.writer_guid,
+                    info.sequence_number,
+                    (&raw const taken).cast(),
+                )
+            }
+            .unwrap();
+
+            let mut clients = [Some(&client)];
+            let ready = wait_set
+                .wait(
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    &mut clients,
+                    Some(Duration::from_secs(20)),
+                )
+                .unwrap();
+            assert!(ready && clients[0].is_some());
+            let mut response = Outer::default();
+            let info = unsafe { client.take_response((&raw mut response).cast()) }
+                .unwrap()
+                .expect("a response");
+            assert_eq!(response.name, [name, b" back".to_vec()].concat());
+            assert_eq!(info.sequence_number, sequence);
+            assert_eq!(info.writer_guid, client.gid());
+        }
+        let mut taken = Outer::default();
+        assert!(
+            unsafe { service.take_request((&raw mut taken).cast()) }
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            unsafe { client.take_response((&raw mut taken).cast()) }
+                .unwrap()
+                .is_none()
+        );
+
+        // The graph has the service, with its server and its client.
+        until("graph", || {
+            let g = b.graph().unwrap();
+            crate::graph::count(&g, crate::graph::Kind::Servers, "/ask") == 1
+                && crate::graph::count(&g, crate::graph::Kind::Clients, "/ask") == 1
+        });
+    }
+
+    #[test]
     fn ignores_its_own_publications_when_asked() {
         let ty = outer_type();
         let ctx = Context::new(domain(1), "").unwrap();
@@ -717,7 +887,13 @@ mod tests {
         let mut guards = [Some(&first), Some(&second)];
         let started = Instant::now();
         let ready = wait_set
-            .wait(&mut [], &mut guards, Some(Duration::from_millis(50)))
+            .wait(
+                &mut [],
+                &mut guards,
+                &mut [],
+                &mut [],
+                Some(Duration::from_millis(50)),
+            )
             .unwrap();
         assert!(!ready && guards.iter().all(Option::is_none));
         assert!(started.elapsed() >= Duration::from_millis(50));
@@ -728,14 +904,18 @@ mod tests {
             other.trigger();
         });
         let mut guards = [Some(&first), Some(&second)];
-        assert!(wait_set.wait(&mut [], &mut guards, None).unwrap());
+        assert!(
+            wait_set
+                .wait(&mut [], &mut guards, &mut [], &mut [], None)
+                .unwrap()
+        );
         assert!(guards[0].is_none() && guards[1].is_some());
         trigger.join().unwrap();
         // Taken by that wait: not triggered any more.
         let mut guards = [Some(&first), Some(&second)];
         assert!(
             !wait_set
-                .wait(&mut [], &mut guards, Some(Duration::ZERO))
+                .wait(&mut [], &mut guards, &mut [], &mut [], Some(Duration::ZERO))
                 .unwrap()
         );
     }
