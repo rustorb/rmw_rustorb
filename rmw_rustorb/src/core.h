@@ -215,8 +215,8 @@ void rrmw_guard_trigger(const rrmw_guard * guard);
 /// An event of a publisher or a subscription.
 typedef struct rrmw_event rrmw_event;
 
-/// The kinds of events; from RRMW_EVENT_LIVELINESS_LOST on, of
-/// publishers.
+/// The kinds of events; from RRMW_EVENT_LIVELINESS_LOST to
+/// RRMW_EVENT_PUBLICATION_MATCHED and the last, of publishers.
 enum
 {
   RRMW_EVENT_LIVELINESS_CHANGED = 0,
@@ -228,6 +228,8 @@ enum
   RRMW_EVENT_OFFERED_DEADLINE_MISSED = 6,
   RRMW_EVENT_OFFERED_QOS_INCOMPATIBLE = 7,
   RRMW_EVENT_PUBLICATION_MATCHED = 8,
+  RRMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE = 9,
+  RRMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE = 10,
 };
 
 /// The status of an event: the counts its kind has, the others 0. The

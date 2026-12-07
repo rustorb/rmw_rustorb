@@ -1,8 +1,9 @@
 // Events: what happens to a publisher or a subscription besides its
 // messages. The counts are kept by the core (core/src/events.rs).
 //
-// Not supported: the incompatible type events. DDS matches by the name
-// of the type, and endpoints with another name are other topics to it.
+// The incompatible type events are of the topic in DDS (INCONSISTENT_TOPIC):
+// every publisher and subscription of the topic in the context is told
+// when another context has it with another type.
 
 #include "rmw/event.h"
 #include "rmw/events_statuses/events_statuses.h"
@@ -35,6 +36,10 @@ int kind_of(rmw_event_type_t type)
       return RRMW_EVENT_OFFERED_QOS_INCOMPATIBLE;
     case RMW_EVENT_PUBLICATION_MATCHED:
       return RRMW_EVENT_PUBLICATION_MATCHED;
+    case RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE:
+      return RRMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE;
+    case RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE:
+      return RRMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
     default:
       return -1;
   }
@@ -68,7 +73,10 @@ rmw_ret_t init(
   rrmw_event * (*make)(const void *, uint32_t), const void * entity)
 {
   const int kind = kind_of(event_type);
-  if (kind < 0 || (kind >= RRMW_EVENT_LIVELINESS_LOST) != of_publisher) {
+  const bool publishers =
+    (kind >= RRMW_EVENT_LIVELINESS_LOST && kind <= RRMW_EVENT_PUBLICATION_MATCHED) ||
+    kind == RRMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE;
+  if (kind < 0 || publishers != of_publisher) {
     RMW_SET_ERROR_MSG("the event type is not supported");
     return RMW_RET_UNSUPPORTED;
   }
@@ -185,6 +193,13 @@ rmw_take_event(const rmw_event_t * event_handle, void * event_info, bool * taken
         info->total_count_change = static_cast<size_t>(status.total_count_change);
         info->current_count = static_cast<size_t>(status.current_count);
         info->current_count_change = static_cast<int32_t>(status.current_count_change);
+        break;
+      }
+    case RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE:
+    case RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE: {
+        auto info = static_cast<rmw_incompatible_type_status_t *>(event_info);
+        info->total_count = total;
+        info->total_count_change = total_change;
         break;
       }
     default:

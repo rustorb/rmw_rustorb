@@ -22,6 +22,7 @@
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
 #include "rosidl_typesupport_cpp/service_type_support.hpp"
 
+#include "test_msgs/msg/basic_types.hpp"
 #include "test_msgs/msg/strings.hpp"
 #include "test_msgs/srv/basic_types.hpp"
 
@@ -668,7 +669,7 @@ TEST_F(Rmw, events) {
   EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_PUBLICATION_MATCHED));
   EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE));
   EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_MESSAGE_LOST));
-  EXPECT_FALSE(rmw_event_type_is_supported(RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE));
+  EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE));
   EXPECT_FALSE(rmw_event_type_is_supported(RMW_EVENT_INVALID));
 
   rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
@@ -694,15 +695,14 @@ TEST_F(Rmw, events) {
   ASSERT_EQ(
     rmw_publisher_event_init(&missed, publisher, RMW_EVENT_OFFERED_DEADLINE_MISSED),
     RMW_RET_OK);
-  // An event of subscriptions is not one of a publisher, nor one that
-  // is not supported at all.
+  // An event of subscriptions is not one of a publisher.
   rmw_event_t wrong = rmw_get_zero_initialized_event();
   EXPECT_EQ(
     rmw_publisher_event_init(&wrong, publisher, RMW_EVENT_SUBSCRIPTION_MATCHED),
     RMW_RET_UNSUPPORTED);
   rmw_reset_error();
   EXPECT_EQ(
-    rmw_publisher_event_init(&wrong, publisher, RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE),
+    rmw_publisher_event_init(&wrong, publisher, RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE),
     RMW_RET_UNSUPPORTED);
   rmw_reset_error();
 
@@ -897,4 +897,71 @@ TEST_F(Rmw, content_filter) {
   EXPECT_EQ(rmw_subscription_content_filter_options_fini(&filter, &allocator), RMW_RET_OK);
   EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
   EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+}
+
+// A publisher of another context with another type on the topic of a
+// subscription: both are told by their incompatible type events.
+TEST_F(Rmw, incompatible_type_events) {
+  ASSERT_TRUE(rmw_event_type_is_supported(RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE));
+  ASSERT_TRUE(rmw_event_type_is_supported(RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE));
+  rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
+  rmw_subscription_t * subscription = rmw_create_subscription(
+    node, strings(), "/ns/two_types", &rmw_qos_profile_default, &subscription_options);
+  ASSERT_NE(subscription, nullptr) << rmw_get_error_string().str;
+  rmw_event_t subscription_event = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_subscription_event_init(
+      &subscription_event, subscription, RMW_EVENT_SUBSCRIPTION_INCOMPATIBLE_TYPE),
+    RMW_RET_OK) << rmw_get_error_string().str;
+  // Not an event of publishers.
+  rmw_event_t wrong = rmw_get_zero_initialized_event();
+  EXPECT_EQ(
+    rmw_subscription_event_init(&wrong, subscription, RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE),
+    RMW_RET_UNSUPPORTED);
+  rmw_reset_error();
+
+  rmw_init_options_t other_options = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(rmw_init_options_copy(&options, &other_options), RMW_RET_OK);
+  rmw_context_t other_context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(rmw_init(&other_options, &other_context), RMW_RET_OK) << rmw_get_error_string().str;
+  rmw_node_t * other_node = rmw_create_node(&other_context, "other", "/ns");
+  ASSERT_NE(other_node, nullptr) << rmw_get_error_string().str;
+  rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
+  rmw_publisher_t * publisher = rmw_create_publisher(
+    other_node,
+    rosidl_typesupport_cpp::get_message_type_support_handle<test_msgs::msg::BasicTypes>(),
+    "/ns/two_types", &rmw_qos_profile_default, &publisher_options);
+  ASSERT_NE(publisher, nullptr) << rmw_get_error_string().str;
+  rmw_event_t publisher_event = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_publisher_event_init(
+      &publisher_event, publisher, RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE),
+    RMW_RET_OK) << rmw_get_error_string().str;
+
+  for (rmw_event_t * event : {&subscription_event, &publisher_event}) {
+    rmw_incompatible_type_status_t status{};
+    bool taken = false;
+    for (int i = 0; i < 1000 && status.total_count == 0; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      ASSERT_EQ(rmw_take_event(event, &status, &taken), RMW_RET_OK);
+    }
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(status.total_count, 1);
+    EXPECT_EQ(status.total_count_change, 1);
+    ASSERT_EQ(rmw_take_event(event, &status, &taken), RMW_RET_OK);
+    EXPECT_EQ(status.total_count_change, 0);
+  }
+  // They never match.
+  size_t matched = 1;
+  ASSERT_EQ(rmw_subscription_count_matched_publishers(subscription, &matched), RMW_RET_OK);
+  EXPECT_EQ(matched, 0u);
+
+  EXPECT_EQ(rmw_event_fini(&publisher_event), RMW_RET_OK);
+  EXPECT_EQ(rmw_event_fini(&subscription_event), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_publisher(other_node, publisher), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_node(other_node), RMW_RET_OK);
+  EXPECT_EQ(rmw_shutdown(&other_context), RMW_RET_OK);
+  EXPECT_EQ(rmw_context_fini(&other_context), RMW_RET_OK);
+  EXPECT_EQ(rmw_init_options_fini(&other_options), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
 }
