@@ -29,6 +29,8 @@ uint64_t nanoseconds(const rmw_time_t & t)
   return t.sec * 1000000000u + t.nsec;
 }
 
+}  // namespace
+
 rmw_time_t duration(uint64_t ns)
 {
   if (ns == RRMW_INFINITE) {
@@ -36,8 +38,6 @@ rmw_time_t duration(uint64_t ns)
   }
   return {ns / 1000000000u, ns % 1000000000u};
 }
-
-}  // namespace
 
 bool decide_qos(
   const rmw_qos_profile_t & asked, bool publisher, rrmw_qos & decided,

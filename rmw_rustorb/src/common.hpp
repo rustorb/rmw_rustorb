@@ -56,6 +56,10 @@ bool decide_qos(
   const rmw_qos_profile_t & asked, bool publisher, rrmw_qos & decided,
   rmw_qos_profile_t & actual);
 
+/// A duration in nanoseconds as rmw writes it (RRMW_INFINITE is
+/// RMW_DURATION_INFINITE).
+rmw_time_t duration(uint64_t ns);
+
 /// The name on DDS of the ROS topic `topic_name`.
 std::string dds_topic_name(const char * topic_name, bool avoid_ros_namespace_conventions);
 
