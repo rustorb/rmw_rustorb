@@ -1,0 +1,577 @@
+//! The functions the C++ side calls (`rrmw_*`, declared in `../src/core.h`).
+//!
+//! A function that fails returns false or null, and the reason is kept
+//! for the thread: [`rrmw_last_error`] gives it.
+
+use std::cell::RefCell;
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::entities::{
+    Context, Guard, INFINITE, MessageInfo, NewMessageCallback, Node, PublisherEntity, Qos,
+    SubscriptionEntity, WaitSetEntity,
+};
+use crate::types::{MessageType, TypeDesc};
+
+thread_local! {
+    static LAST_ERROR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+/// Keeps `what` as the reason of the failure on this thread.
+pub(crate) fn set_error(what: impl std::fmt::Display) {
+    let text = what.to_string().replace('\0', " ");
+    LAST_ERROR.with(|e| *e.borrow_mut() = CString::new(text).unwrap_or_default());
+}
+
+/// Why the last `rrmw_*` function that failed on this thread failed. The
+/// string is valid until the next failure on the thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn rrmw_last_error() -> *const c_char {
+    LAST_ERROR.with(|e| e.borrow().as_ptr())
+}
+
+/// A message type, from its description. Null when the description
+/// cannot be used. Freed with [`rrmw_type_free`].
+///
+/// # Safety
+///
+/// As [`MessageType::from_desc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_type_new(desc: *const TypeDesc) -> *const MessageType {
+    match unsafe { MessageType::from_desc(desc) } {
+        Ok(t) => Arc::into_raw(t),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null()
+        }
+    }
+}
+
+/// Frees a type of [`rrmw_type_new`]. Null is ignored.
+///
+/// # Safety
+///
+/// `ty` must come from [`rrmw_type_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_type_free(ty: *const MessageType) {
+    if !ty.is_null() {
+        drop(unsafe { Arc::from_raw(ty) });
+    }
+}
+
+/// Serializes the message at `message`. `reserve` is called once, with
+/// `context` and the length of the payload, and gives where to write it
+/// (null: no memory).
+///
+/// # Safety
+///
+/// `ty` must be a type of [`rrmw_type_new`], `message` a valid message of
+/// it, and `reserve` must give `len` writable octets or null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_serialize(
+    ty: *const MessageType,
+    message: *const c_void,
+    context: *mut c_void,
+    reserve: unsafe extern "C" fn(context: *mut c_void, len: usize) -> *mut u8,
+) -> bool {
+    let ty = unsafe { &*ty };
+    let bytes = match unsafe { ty.serialize(message) } {
+        Ok(b) => b,
+        Err(e) => {
+            set_error(e);
+            return false;
+        }
+    };
+    let to = unsafe { reserve(context, bytes.len()) };
+    if to.is_null() {
+        set_error(format_args!("no memory for {} octets", bytes.len()));
+        return false;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to, bytes.len()) };
+    true
+}
+
+/// Reads the payload of `len` octets at `data` into the message at
+/// `message`.
+///
+/// # Safety
+///
+/// `ty` must be a type of [`rrmw_type_new`], `message` a valid,
+/// initialized message of it, and `data` must point to `len` octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_deserialize(
+    ty: *const MessageType,
+    data: *const u8,
+    len: usize,
+    message: *mut c_void,
+) -> bool {
+    let ty = unsafe { &*ty };
+    let payload = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    match unsafe { ty.deserialize(payload, message) } {
+        Ok(()) => true,
+        Err(e) => {
+            set_error(e);
+            false
+        }
+    }
+}
+
+// ---- Contexts, nodes, publishers, subscriptions, waiting ----
+
+/// The text at `p`; empty for null.
+unsafe fn text<'a>(p: *const c_char) -> std::borrow::Cow<'a, str> {
+    if p.is_null() {
+        "".into()
+    } else {
+        unsafe { CStr::from_ptr(p) }.to_string_lossy()
+    }
+}
+
+/// A box for the C++ side, or null with the reason kept.
+fn boxed<T>(made: Result<T, crate::types::Error>) -> *mut T {
+    match made {
+        Ok(v) => Box::into_raw(Box::new(v)),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+unsafe fn unbox<T>(p: *mut T) {
+    if !p.is_null() {
+        drop(unsafe { Box::from_raw(p) });
+    }
+}
+
+/// A clone of the type behind a pointer of [`rrmw_type_new`].
+unsafe fn shared(ty: *const MessageType) -> Arc<MessageType> {
+    unsafe {
+        Arc::increment_strong_count(ty);
+        Arc::from_raw(ty)
+    }
+}
+
+/// A context: a participant in DDS domain `domain_id`, of `enclave`
+/// (null or empty: `/`). Null when it cannot be made.
+///
+/// # Safety
+///
+/// `enclave` must be null or a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_context_new(
+    domain_id: u32,
+    enclave: *const c_char,
+) -> *const Context {
+    match Context::new(domain_id, &unsafe { text(enclave) }) {
+        Ok(c) => Arc::into_raw(c),
+        Err(e) => {
+            set_error(e);
+            std::ptr::null()
+        }
+    }
+}
+
+/// Frees a context. Its participant is gone when its nodes are too.
+///
+/// # Safety
+///
+/// `ctx` must come from [`rrmw_context_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_context_free(ctx: *const Context) {
+    if !ctx.is_null() {
+        drop(unsafe { Arc::from_raw(ctx) });
+    }
+}
+
+/// The guard condition triggered when the graph may have changed. It
+/// lives as long as the context.
+///
+/// # Safety
+///
+/// `ctx` must be a context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_context_graph_guard(ctx: *const Context) -> *const Guard {
+    unsafe { &*ctx }.graph_condition()
+}
+
+/// A node. Null when it cannot be made.
+///
+/// # Safety
+///
+/// `ctx` must be a context, `name` and `namespace` C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_node_new(
+    ctx: *const Context,
+    name: *const c_char,
+    namespace: *const c_char,
+) -> *mut Node {
+    let ctx = unsafe {
+        Arc::increment_strong_count(ctx);
+        Arc::from_raw(ctx)
+    };
+    boxed(Node::new(&ctx, &unsafe { text(name) }, &unsafe {
+        text(namespace)
+    }))
+}
+
+/// Frees a node.
+///
+/// # Safety
+///
+/// `node` must come from [`rrmw_node_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_node_free(node: *mut Node) {
+    unsafe { unbox(node) }
+}
+
+/// A publisher of `ty` on DDS topic `dds_topic`. Null when it cannot be
+/// made.
+///
+/// # Safety
+///
+/// `node` must be a node, `ty` a type of [`rrmw_type_new`], `dds_topic`
+/// a C string and `qos` valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_new(
+    node: *const Node,
+    ty: *const MessageType,
+    dds_topic: *const c_char,
+    qos: *const Qos,
+) -> *mut PublisherEntity {
+    boxed(PublisherEntity::new(
+        unsafe { &*node },
+        unsafe { shared(ty) },
+        &unsafe { text(dds_topic) },
+        unsafe { &*qos },
+    ))
+}
+
+/// Frees a publisher.
+///
+/// # Safety
+///
+/// `publisher` must come from [`rrmw_publisher_new`] and not be used
+/// after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_free(publisher: *mut PublisherEntity) {
+    unsafe { unbox(publisher) }
+}
+
+/// Writes the 16 octets of the GID of a publisher to `gid`.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher, `gid` room for 16 octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_gid(publisher: *const PublisherEntity, gid: *mut u8) {
+    let bytes = unsafe { &*publisher }.gid();
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), gid, 16) };
+}
+
+fn done(result: Result<(), crate::types::Error>) -> bool {
+    result.map_err(set_error).is_ok()
+}
+
+/// Publishes the message at `message`.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher, `message` a valid message of its
+/// type.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publish(
+    publisher: *const PublisherEntity,
+    message: *const c_void,
+) -> bool {
+    done(unsafe { (*publisher).publish(message) })
+}
+
+/// Publishes a message already serialized.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher, `data` must point to `len` octets.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publish_serialized(
+    publisher: *const PublisherEntity,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    let payload = if len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, len) }
+    };
+    done(unsafe { &*publisher }.publish_serialized(payload))
+}
+
+/// How many subscriptions a publisher is matched with.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_matched(publisher: *const PublisherEntity) -> usize {
+    unsafe { &*publisher }.matched()
+}
+
+fn timeout(ns: u64) -> Option<Duration> {
+    (ns != INFINITE).then(|| Duration::from_nanos(ns))
+}
+
+/// Waits until the reliable subscriptions have all that was published,
+/// at most `timeout_ns` nanoseconds (`UINT64_MAX`: without end). 1 when
+/// they have, 0 when the time passed first, -1 for an error.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_wait_for_all_acked(
+    publisher: *const PublisherEntity,
+    timeout_ns: u64,
+) -> i32 {
+    let wait = timeout(timeout_ns).unwrap_or(Duration::MAX);
+    match unsafe { &*publisher }.wait_for_all_acked(wait) {
+        Ok(acked) => i32::from(acked),
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// Asserts the liveliness of a publisher.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_assert_liveliness(
+    publisher: *const PublisherEntity,
+) -> bool {
+    done(unsafe { &*publisher }.assert_liveliness())
+}
+
+/// A subscription to `ty` on DDS topic `dds_topic`. Null when it cannot
+/// be made.
+///
+/// # Safety
+///
+/// As [`rrmw_publisher_new`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_new(
+    node: *const Node,
+    ty: *const MessageType,
+    dds_topic: *const c_char,
+    qos: *const Qos,
+    ignore_local_publications: bool,
+) -> *mut SubscriptionEntity {
+    boxed(SubscriptionEntity::new(
+        unsafe { &*node },
+        unsafe { shared(ty) },
+        &unsafe { text(dds_topic) },
+        unsafe { &*qos },
+        ignore_local_publications,
+    ))
+}
+
+/// Frees a subscription.
+///
+/// # Safety
+///
+/// `subscription` must come from [`rrmw_subscription_new`] and not be
+/// used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_free(subscription: *mut SubscriptionEntity) {
+    unsafe { unbox(subscription) }
+}
+
+/// Takes the next message into the message at `message`. 1 when one was
+/// taken (`info` is filled when not null), 0 when there is none, -1 for
+/// an error (the message taken is lost).
+///
+/// # Safety
+///
+/// `subscription` must be a subscription, `message` a valid, initialized
+/// message of its type, `info` null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_take(
+    subscription: *const SubscriptionEntity,
+    message: *mut c_void,
+    info: *mut MessageInfo,
+) -> i32 {
+    match unsafe { (*subscription).take(message) } {
+        Ok(Some(i)) => {
+            if !info.is_null() {
+                unsafe { *info = i };
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// Takes the next message as it came: `reserve` gives where to write its
+/// octets, as for [`rrmw_serialize`]. Returns as [`rrmw_take`].
+///
+/// # Safety
+///
+/// `subscription` must be a subscription, `reserve` as for
+/// [`rrmw_serialize`], `info` null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_take_serialized(
+    subscription: *const SubscriptionEntity,
+    context: *mut c_void,
+    reserve: unsafe extern "C" fn(context: *mut c_void, len: usize) -> *mut u8,
+    info: *mut MessageInfo,
+) -> i32 {
+    let Some((payload, i)) = unsafe { &*subscription }.take_serialized() else {
+        return 0;
+    };
+    let to = unsafe { reserve(context, payload.len()) };
+    if to.is_null() {
+        set_error(format_args!("no memory for {} octets", payload.len()));
+        return -1;
+    }
+    unsafe { std::ptr::copy_nonoverlapping(payload.as_ptr(), to, payload.len()) };
+    if !info.is_null() {
+        unsafe { *info = i };
+    }
+    1
+}
+
+/// How many publishers a subscription is matched with.
+///
+/// # Safety
+///
+/// `subscription` must be a subscription.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_matched(
+    subscription: *const SubscriptionEntity,
+) -> usize {
+    unsafe { &*subscription }.matched()
+}
+
+/// Sets, or with a null `callback` removes, the function called (from a
+/// thread of the middleware) when messages arrive.
+///
+/// # Safety
+///
+/// `subscription` must be a subscription; `callback` must be callable
+/// with `user_data` until it is replaced or the subscription freed.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_set_callback(
+    subscription: *const SubscriptionEntity,
+    callback: Option<NewMessageCallback>,
+    user_data: *const c_void,
+) {
+    unsafe { &*subscription }.set_callback(callback.map(|f| (f, user_data)));
+}
+
+/// A guard condition.
+#[unsafe(no_mangle)]
+pub extern "C" fn rrmw_guard_new() -> *mut Guard {
+    Box::into_raw(Box::new(Guard::new()))
+}
+
+/// Frees a guard condition of [`rrmw_guard_new`].
+///
+/// # Safety
+///
+/// `guard` must come from [`rrmw_guard_new`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_guard_free(guard: *mut Guard) {
+    unsafe { unbox(guard) }
+}
+
+/// Triggers a guard condition.
+///
+/// # Safety
+///
+/// `guard` must be a guard condition.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_guard_trigger(guard: *const Guard) {
+    unsafe { &*guard }.trigger();
+}
+
+/// A wait set.
+#[unsafe(no_mangle)]
+pub extern "C" fn rrmw_wait_set_new() -> *mut WaitSetEntity {
+    Box::into_raw(Box::new(WaitSetEntity::new()))
+}
+
+/// Frees a wait set.
+///
+/// # Safety
+///
+/// `wait_set` must come from [`rrmw_wait_set_new`] and not be used
+/// after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_wait_set_free(wait_set: *mut WaitSetEntity) {
+    unsafe { unbox(wait_set) }
+}
+
+/// Waits until one of the subscriptions has a message or one of the
+/// guard conditions is triggered, at most `timeout_ns` nanoseconds
+/// (`UINT64_MAX`: without end). On return the entries that are not
+/// ready are null, and the guard conditions left are no longer
+/// triggered. 1 when something is ready, 0 when nothing is, -1 for an
+/// error.
+///
+/// # Safety
+///
+/// `wait_set` must be a wait set; the arrays must hold that many
+/// pointers, each null or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_wait(
+    wait_set: *const WaitSetEntity,
+    subscriptions: *mut *const SubscriptionEntity,
+    subscription_count: usize,
+    guards: *mut *const Guard,
+    guard_count: usize,
+    timeout_ns: u64,
+) -> i32 {
+    unsafe fn entries<'a, T>(p: *mut *const T, n: usize) -> &'a mut [*const T] {
+        if n == 0 {
+            &mut []
+        } else {
+            unsafe { std::slice::from_raw_parts_mut(p, n) }
+        }
+    }
+    let subscriptions = unsafe { entries(subscriptions, subscription_count) };
+    let guards = unsafe { entries(guards, guard_count) };
+    let mut s: Vec<Option<&SubscriptionEntity>> = subscriptions
+        .iter()
+        .map(|p| unsafe { p.as_ref() })
+        .collect();
+    let mut g: Vec<Option<&Guard>> = guards.iter().map(|p| unsafe { p.as_ref() }).collect();
+    let ready = match unsafe { &*wait_set }.wait(&mut s, &mut g, timeout(timeout_ns)) {
+        Ok(ready) => ready,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    for (p, s) in subscriptions.iter_mut().zip(&s) {
+        if s.is_none() {
+            *p = std::ptr::null();
+        }
+    }
+    for (p, g) in guards.iter_mut().zip(&g) {
+        if g.is_none() {
+            *p = std::ptr::null();
+        }
+    }
+    i32::from(ready)
+}

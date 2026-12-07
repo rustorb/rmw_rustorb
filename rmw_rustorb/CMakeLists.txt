@@ -10,7 +10,9 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
 endif()
 
 find_package(ament_cmake REQUIRED)
+find_package(rcutils REQUIRED)
 find_package(rmw REQUIRED)
+find_package(rosidl_runtime_c REQUIRED)
 find_package(rosidl_typesupport_introspection_c REQUIRED)
 find_package(rosidl_typesupport_introspection_cpp REQUIRED)
 
@@ -37,6 +39,16 @@ add_dependencies(rustorb_dds_rmw rustorb_dds_rmw_build)
 
 add_library(${PROJECT_NAME} SHARED
   src/identifier.cpp
+  src/init.cpp
+  src/misc.cpp
+  src/node.cpp
+  src/not_yet.cpp
+  src/publisher.cpp
+  src/qos.cpp
+  src/serialize.cpp
+  src/subscription.cpp
+  src/typesupport.cpp
+  src/wait.cpp
 )
 target_include_directories(${PROJECT_NAME} PRIVATE src)
 target_link_libraries(${PROJECT_NAME} PUBLIC
@@ -44,6 +56,8 @@ target_link_libraries(${PROJECT_NAME} PUBLIC
 )
 find_package(Threads REQUIRED)
 target_link_libraries(${PROJECT_NAME} PRIVATE
+  rcutils::rcutils
+  rosidl_runtime_c::rosidl_runtime_c
   rosidl_typesupport_introspection_c::rosidl_typesupport_introspection_c
   rosidl_typesupport_introspection_cpp::rosidl_typesupport_introspection_cpp
   rustorb_dds_rmw
@@ -77,6 +91,46 @@ if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)
   ament_add_gtest(test_identifier test/test_identifier.cpp)
   target_link_libraries(test_identifier ${PROJECT_NAME})
+
+  find_package(rosidl_typesupport_cpp REQUIRED)
+  find_package(test_msgs REQUIRED)
+  ament_add_gtest(test_serialize test/test_serialize.cpp)
+  target_link_libraries(test_serialize
+    ${PROJECT_NAME}
+    rcutils::rcutils
+    rosidl_typesupport_cpp::rosidl_typesupport_cpp
+    ${test_msgs_TARGETS}
+    ${CMAKE_DL_LIBS}
+  )
+
+  ament_add_gtest(test_rmw test/test_rmw.cpp)
+  target_link_libraries(test_rmw
+    ${PROJECT_NAME}
+    rcutils::rcutils
+    rosidl_typesupport_cpp::rosidl_typesupport_cpp
+    ${test_msgs_TARGETS}
+  )
+
+  # A talker and a listener with rclcpp, run with rmw_rustorb on both
+  # sides, and with rmw_fastrtps_cpp on one when it is installed.
+  find_package(rclcpp REQUIRED)
+  find_package(std_msgs REQUIRED)
+  add_executable(pubsub test/pubsub.cpp)
+  target_link_libraries(pubsub rclcpp::rclcpp ${std_msgs_TARGETS})
+  set(domain 80)
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 talker)
+    list(GET pair 1 listener)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(pubsub_${talker}_to_${listener}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/pubsub.sh"
+        "$<TARGET_FILE:pubsub>" ${talker} ${listener} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 120
+    )
+  endforeach()
 endif()
 
 ament_package()

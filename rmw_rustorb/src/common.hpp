@@ -1,0 +1,87 @@
+// What the rmw functions share: what is behind the handles, and checks.
+#ifndef RMW_RUSTORB__COMMON_HPP_
+#define RMW_RUSTORB__COMMON_HPP_
+
+#include <cstring>
+#include <string>
+
+#include "rmw/error_handling.h"
+#include "rmw/rmw.h"
+
+#include "core.h"
+
+// Behind rmw_context_t::impl.
+struct rmw_context_impl_s
+{
+  const rrmw_context * core = nullptr;
+  bool is_shutdown = false;
+};
+
+namespace rmw_rustorb
+{
+
+// Behind rmw_node_t::data.
+struct Node
+{
+  rrmw_node * core = nullptr;
+  rmw_guard_condition_t graph_guard{};
+};
+
+// Behind rmw_publisher_t::data.
+struct Publisher
+{
+  rrmw_publisher * core = nullptr;
+  // The QoS it has.
+  rmw_qos_profile_t qos{};
+};
+
+// Behind rmw_subscription_t::data.
+struct Subscription
+{
+  rrmw_subscription * core = nullptr;
+  rmw_qos_profile_t qos{};
+};
+
+/// Whether an identifier is that of this implementation.
+inline bool ours(const char * identifier)
+{
+  return identifier &&
+         (identifier == rrmw_identifier() || std::strcmp(identifier, rrmw_identifier()) == 0);
+}
+
+/// Decides each policy of a profile for a publisher or a subscription:
+/// `decided` for the core, `actual` as rmw reports it. False, with the
+/// error set, for a profile that cannot be used.
+bool decide_qos(
+  const rmw_qos_profile_t & asked, bool publisher, rrmw_qos & decided,
+  rmw_qos_profile_t & actual);
+
+/// The name on DDS of the ROS topic `topic_name`.
+std::string dds_topic_name(const char * topic_name, bool avoid_ros_namespace_conventions);
+
+/// Whether the topic name can be used (the error is set when not).
+bool valid_topic_name(const char * topic_name, bool avoid_ros_namespace_conventions);
+
+/// Makes room for `len` octets in the rmw_serialized_message_t at
+/// `context`, and gives where they go: what rrmw_serialize and
+/// rrmw_take_serialized ask for.
+uint8_t * reserve_serialized(void * context, size_t len);
+
+/// A copy of a string made with rmw_allocate, or NULL.
+char * copy_string(const char * s);
+
+}  // namespace rmw_rustorb
+
+#define RRMW_CHECK_NULL(argument, result) \
+  if (!(argument)) { \
+    RMW_SET_ERROR_MSG(#argument " is null"); \
+    return result; \
+  }
+
+#define RRMW_CHECK_OURS(handle, result) \
+  if (!rmw_rustorb::ours((handle)->implementation_identifier)) { \
+    RMW_SET_ERROR_MSG(#handle " is not of rmw_rustorb"); \
+    return result; \
+  }
+
+#endif  // RMW_RUSTORB__COMMON_HPP_

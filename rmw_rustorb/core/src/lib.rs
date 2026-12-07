@@ -6,9 +6,9 @@
 
 use std::ffi::{CStr, c_char};
 
-// The DDS under the rmw functions. Nothing of them is used yet.
-use rustorb_dds as _;
-use rustorb_dds_ros2 as _;
+pub mod entities;
+pub mod ffi;
+pub mod types;
 
 /// The identifier of this rmw implementation.
 pub const IDENTIFIER: &CStr = c"rmw_rustorb";

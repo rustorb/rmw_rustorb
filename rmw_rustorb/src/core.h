@@ -2,6 +2,10 @@
 #ifndef RMW_RUSTORB__CORE_H_
 #define RMW_RUSTORB__CORE_H_
 
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C"
 {
@@ -13,6 +17,191 @@ const char * rrmw_identifier(void);
 
 /// The serialization format of the messages: "cdr".
 const char * rrmw_serialization_format(void);
+
+/// Why the last rrmw function that failed on this thread failed. Valid
+/// until the next failure on the thread.
+const char * rrmw_last_error(void);
+
+// ---- Message types (core/src/types.rs) ----
+
+struct rrmw_type_desc;
+
+/// A member of a message. The kinds are the field types of the
+/// introspection type supports (ROS_TYPE_*).
+typedef struct rrmw_member_desc
+{
+  const char * name;
+  uint8_t kind;
+  /// One of RRMW_SINGLE, RRMW_ARRAY, RRMW_SEQUENCE, RRMW_BOUNDED_SEQUENCE.
+  uint8_t container;
+  /// The length of an array, or the bound of a bounded sequence.
+  size_t array_size;
+  /// The bound of a bounded string, or 0.
+  size_t string_bound;
+  uint32_t offset;
+  /// The type of a member that is a message.
+  const struct rrmw_type_desc * nested;
+  size_t (* size)(const void *);
+  const void * (* get_const)(const void *, size_t);
+  void * (* get)(void *, size_t);
+  void (* fetch)(const void *, size_t, void *);
+  void (* assign)(void *, size_t, const void *);
+  /// bool (*)(void *, size_t) in C, void (*)(void *, size_t) in C++.
+  const void * resize;
+} rrmw_member_desc;
+
+#define RRMW_SINGLE 0
+#define RRMW_ARRAY 1
+#define RRMW_SEQUENCE 2
+#define RRMW_BOUNDED_SEQUENCE 3
+
+/// The strings of one language: their size in memory, and how to read
+/// and set them.
+typedef struct rrmw_string_ops
+{
+  size_t string_size;
+  size_t wstring_size;
+  void (* str_get)(const void *, const uint8_t **, size_t *);
+  bool (* str_set)(void *, const uint8_t *, size_t);
+  void (* wstr_get)(const void *, const uint16_t **, size_t *);
+  bool (* wstr_set)(void *, const uint16_t *, size_t);
+} rrmw_string_ops;
+
+/// A message type.
+typedef struct rrmw_type_desc
+{
+  /// "pkg__msg" (C) or "pkg::msg" (C++).
+  const char * message_namespace;
+  const char * name;
+  /// Whether the messages are C++ objects.
+  bool cpp;
+  size_t size_of;
+  uint32_t member_count;
+  const rrmw_member_desc * members;
+  const rrmw_string_ops * ops;
+  /// The version of the type hash (RIHS: 1), or 0 for none.
+  uint8_t hash_version;
+  uint8_t hash[32];
+} rrmw_type_desc;
+
+/// A message type the core has taken in.
+typedef struct rrmw_type rrmw_type;
+
+/// Takes a description in: all of it is copied, only its functions must
+/// stay. NULL when it cannot be used (rrmw_last_error).
+const rrmw_type * rrmw_type_new(const rrmw_type_desc * desc);
+
+void rrmw_type_free(const rrmw_type * type);
+
+/// Serializes a message. `reserve` is called once with the length of the
+/// payload and gives where to write it (NULL: no memory).
+bool rrmw_serialize(
+  const rrmw_type * type, const void * message,
+  void * context, uint8_t * (*reserve)(void * context, size_t len));
+
+/// Reads a payload into an initialized message.
+bool rrmw_deserialize(
+  const rrmw_type * type, const uint8_t * data, size_t len, void * message);
+
+// ---- Contexts, nodes, publishers, subscriptions, waiting
+// (core/src/entities.rs) ----
+//
+// The functions that make something return NULL when they cannot
+// (rrmw_last_error says why).
+
+typedef struct rrmw_context rrmw_context;
+typedef struct rrmw_node rrmw_node;
+typedef struct rrmw_publisher rrmw_publisher;
+typedef struct rrmw_subscription rrmw_subscription;
+typedef struct rrmw_guard rrmw_guard;
+typedef struct rrmw_wait_set rrmw_wait_set;
+
+/// "Without end", for the durations in nanoseconds.
+#define RRMW_INFINITE UINT64_MAX
+
+/// The QoS of a publisher or subscription, each policy decided.
+typedef struct rrmw_qos
+{
+  bool reliable;
+  bool transient_local;
+  bool keep_all;
+  bool manual_liveliness;
+  size_t depth;
+  uint64_t deadline_ns;
+  uint64_t lifespan_ns;
+  uint64_t lease_ns;
+} rrmw_qos;
+
+/// What is known of a message taken. The times are in nanoseconds since
+/// the epoch.
+typedef struct rrmw_message_info
+{
+  int64_t source_timestamp;
+  int64_t received_timestamp;
+  uint64_t sequence_number;
+  uint8_t publisher_gid[16];
+} rrmw_message_info;
+
+/// A participant in a DDS domain, of an enclave (NULL: "/").
+const rrmw_context * rrmw_context_new(uint32_t domain_id, const char * enclave);
+void rrmw_context_free(const rrmw_context * context);
+/// The guard condition triggered when the graph may have changed. It
+/// lives as long as the context.
+const rrmw_guard * rrmw_context_graph_guard(const rrmw_context * context);
+
+rrmw_node * rrmw_node_new(
+  const rrmw_context * context, const char * name, const char * namespace_);
+void rrmw_node_free(rrmw_node * node);
+
+rrmw_publisher * rrmw_publisher_new(
+  const rrmw_node * node, const rrmw_type * type, const char * dds_topic,
+  const rrmw_qos * qos);
+void rrmw_publisher_free(rrmw_publisher * publisher);
+void rrmw_publisher_gid(const rrmw_publisher * publisher, uint8_t * gid);
+bool rrmw_publish(const rrmw_publisher * publisher, const void * message);
+bool rrmw_publish_serialized(
+  const rrmw_publisher * publisher, const uint8_t * data, size_t len);
+size_t rrmw_publisher_matched(const rrmw_publisher * publisher);
+/// 1: all acknowledged; 0: the time passed first; -1: an error.
+int32_t rrmw_publisher_wait_for_all_acked(
+  const rrmw_publisher * publisher, uint64_t timeout_ns);
+bool rrmw_publisher_assert_liveliness(const rrmw_publisher * publisher);
+
+rrmw_subscription * rrmw_subscription_new(
+  const rrmw_node * node, const rrmw_type * type, const char * dds_topic,
+  const rrmw_qos * qos, bool ignore_local_publications);
+void rrmw_subscription_free(rrmw_subscription * subscription);
+/// 1: a message was taken (info, when not NULL, is filled); 0: there is
+/// none; -1: an error.
+int32_t rrmw_take(
+  const rrmw_subscription * subscription, void * message, rrmw_message_info * info);
+/// The same for the message as it came; reserve as for rrmw_serialize.
+int32_t rrmw_take_serialized(
+  const rrmw_subscription * subscription,
+  void * context, uint8_t * (*reserve)(void * context, size_t len),
+  rrmw_message_info * info);
+size_t rrmw_subscription_matched(const rrmw_subscription * subscription);
+/// Sets, or with NULL removes, the function called from a thread of the
+/// middleware when messages arrive.
+void rrmw_subscription_set_callback(
+  const rrmw_subscription * subscription,
+  void (* callback)(const void * user_data, size_t count), const void * user_data);
+
+rrmw_guard * rrmw_guard_new(void);
+void rrmw_guard_free(rrmw_guard * guard);
+void rrmw_guard_trigger(const rrmw_guard * guard);
+
+rrmw_wait_set * rrmw_wait_set_new(void);
+void rrmw_wait_set_free(rrmw_wait_set * wait_set);
+/// Waits until a subscription has a message or a guard condition is
+/// triggered, at most timeout_ns. On return the entries that are not
+/// ready are NULL, and the guard conditions left are not triggered any
+/// more. 1: something is ready; 0: nothing; -1: an error.
+int32_t rrmw_wait(
+  const rrmw_wait_set * wait_set,
+  const rrmw_subscription ** subscriptions, size_t subscription_count,
+  const rrmw_guard ** guards, size_t guard_count,
+  uint64_t timeout_ns);
 
 #ifdef __cplusplus
 }

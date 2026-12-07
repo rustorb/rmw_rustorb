@@ -14,6 +14,7 @@ crate-type = ["staticlib", "rlib"]
 [dependencies]
 # The released crates once the work of rustorb/rustorb-dds#157 is in a release.
 rustorb-dds = { git = "https://github.com/rustorb/rustorb-dds", branch = "main" }
+rustorb-cdr = "0.8.1"
 rustorb-dds-ros2 = { git = "https://github.com/rustorb/rustorb-dds", branch = "main" }
 
 [profile.release]
