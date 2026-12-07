@@ -38,6 +38,7 @@ set_target_properties(rustorb_dds_rmw PROPERTIES IMPORTED_LOCATION "${CORE_LIB}"
 add_dependencies(rustorb_dds_rmw rustorb_dds_rmw_build)
 
 add_library(${PROJECT_NAME} SHARED
+  src/event.cpp
   src/graph.cpp
   src/identifier.cpp
   src/init.cpp
@@ -163,6 +164,24 @@ if(BUILD_TESTING)
     ament_add_test(service_${server}_called_by_${caller}
       COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/service.sh"
         "$<TARGET_FILE:service>" ${server} ${caller} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 240
+    )
+  endforeach()
+
+  # An offerer and a requester with rclcpp: the events (incompatible QoS,
+  # matched, liveliness), in the same pairings.
+  add_executable(events test/events.cpp)
+  target_link_libraries(events rclcpp::rclcpp ${std_msgs_TARGETS})
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 offerer)
+    list(GET pair 1 requester)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(events_${offerer}_offers_to_${requester}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/events.sh"
+        "$<TARGET_FILE:events>" ${offerer} ${requester} ${domain}
       GENERATE_RESULT_FOR_RETURN_CODE_ZERO
       APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
       TIMEOUT 240

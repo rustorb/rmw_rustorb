@@ -12,6 +12,7 @@ use crate::entities::{
     Context, Guard, INFINITE, MessageInfo, NewMessageCallback, Node, PublisherEntity, Qos,
     SubscriptionEntity, WaitSetEntity,
 };
+use crate::events::{EventEntity, EventKind, EventStatus};
 use crate::graph::{self, EndpointInfo, Endpoints, Kind, Rows};
 use crate::services::{ClientEntity, ServiceEntity, ServiceInfo};
 use crate::types::{MessageType, TypeDesc};
@@ -525,8 +526,8 @@ pub unsafe extern "C" fn rrmw_wait_set_free(wait_set: *mut WaitSetEntity) {
 }
 
 /// Waits until one of the subscriptions has a message, one of the
-/// services a request, one of the clients a response or one of the guard
-/// conditions is triggered, at most `timeout_ns` nanoseconds
+/// services a request, one of the clients a response, one of the events
+/// happened or one of the guard conditions is triggered, at most `timeout_ns` nanoseconds
 /// (`UINT64_MAX`: without end). On return the entries that are not
 /// ready are null, and the guard conditions left are no longer
 /// triggered. 1 when something is ready, 0 when nothing is, -1 for an
@@ -547,6 +548,8 @@ pub unsafe extern "C" fn rrmw_wait(
     service_count: usize,
     clients: *mut *const ClientEntity,
     client_count: usize,
+    events: *mut *const EventEntity,
+    event_count: usize,
     timeout_ns: u64,
 ) -> i32 {
     unsafe fn entries<'a, T>(p: *mut *const T, n: usize) -> &'a mut [*const T] {
@@ -571,20 +574,101 @@ pub unsafe extern "C" fn rrmw_wait(
     let services = unsafe { entries(services, service_count) };
     let clients = unsafe { entries(clients, client_count) };
     let (mut s, mut g) = (refs(subscriptions), refs(guards));
-    let (mut sv, mut c) = (refs(services), refs(clients));
-    let ready =
-        match unsafe { &*wait_set }.wait(&mut s, &mut g, &mut sv, &mut c, timeout(timeout_ns)) {
-            Ok(ready) => ready,
-            Err(e) => {
-                set_error(e);
-                return -1;
-            }
-        };
+    let events = unsafe { entries(events, event_count) };
+    let (mut sv, mut c, mut ev) = (refs(services), refs(clients), refs(events));
+    let ready = match unsafe { &*wait_set }.wait(
+        &mut s,
+        &mut g,
+        &mut sv,
+        &mut c,
+        &mut ev,
+        timeout(timeout_ns),
+    ) {
+        Ok(ready) => ready,
+        Err(e) => {
+            set_error(e);
+            return -1;
+        }
+    };
+    clear(events, &ev);
     clear(subscriptions, &s);
     clear(guards, &g);
     clear(services, &sv);
     clear(clients, &c);
     i32::from(ready)
+}
+
+// ---- Events ----
+
+/// The event of `kind` (an [`EventKind`], by its number) of a publisher.
+/// Null when there is no such event of a publisher.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_event(
+    publisher: *const PublisherEntity,
+    kind: u32,
+) -> *mut EventEntity {
+    match EventKind::from_u32(kind).and_then(|k| unsafe { &*publisher }.event(k)) {
+        Some(e) => Box::into_raw(Box::new(e)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The event of `kind` of a subscription. Null when there is no such
+/// event of a subscription.
+///
+/// # Safety
+///
+/// `subscription` must be a subscription.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_event(
+    subscription: *const SubscriptionEntity,
+    kind: u32,
+) -> *mut EventEntity {
+    match EventKind::from_u32(kind).and_then(|k| unsafe { &*subscription }.event(k)) {
+        Some(e) => Box::into_raw(Box::new(e)),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// Frees an event. It may be freed after its publisher or subscription.
+///
+/// # Safety
+///
+/// `event` must come from [`rrmw_publisher_event`] or
+/// [`rrmw_subscription_event`] and not be used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_event_free(event: *mut EventEntity) {
+    unsafe { unbox(event) }
+}
+
+/// Writes the status of the event to `status`, with what changed since
+/// the last take; the event is then no longer ready.
+///
+/// # Safety
+///
+/// `event` must be an event, `status` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_event_take(event: *const EventEntity, status: *mut EventStatus) {
+    unsafe { status.write((*event).take()) };
+}
+
+/// Sets, or with a null `callback` removes, the function called (from a
+/// thread of the middleware) when the event happens.
+///
+/// # Safety
+///
+/// As [`rrmw_subscription_set_callback`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_event_set_callback(
+    event: *const EventEntity,
+    callback: Option<NewMessageCallback>,
+    user_data: *const c_void,
+) {
+    unsafe { &*event }.set_callback(callback.map(|f| (f, user_data)));
 }
 
 // ---- Services and clients ----

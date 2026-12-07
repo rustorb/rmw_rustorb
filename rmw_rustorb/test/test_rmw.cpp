@@ -11,6 +11,8 @@
 #include "rcutils/allocator.h"
 #include "rcutils/strdup.h"
 #include "rmw/error_handling.h"
+#include "rmw/event.h"
+#include "rmw/events_statuses/events_statuses.h"
 #include "rmw/get_node_info_and_types.h"
 #include "rmw/get_service_names_and_types.h"
 #include "rmw/get_topic_endpoint_info.h"
@@ -651,4 +653,144 @@ TEST_F(Rmw, service) {
   EXPECT_EQ(rmw_destroy_service(node, service), RMW_RET_OK);
   ASSERT_EQ(rmw_count_services(node, "/ns/ask", &count), RMW_RET_OK);
   EXPECT_EQ(count, 0u);
+}
+
+TEST_F(Rmw, events) {
+  EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_PUBLICATION_MATCHED));
+  EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE));
+  EXPECT_TRUE(rmw_event_type_is_supported(RMW_EVENT_MESSAGE_LOST));
+  EXPECT_FALSE(rmw_event_type_is_supported(RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE));
+  EXPECT_FALSE(rmw_event_type_is_supported(RMW_EVENT_INVALID));
+
+  rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
+  rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
+  // A best-effort publisher with a deadline of 100 ms.
+  rmw_qos_profile_t offered = rmw_qos_profile_default;
+  offered.reliability = RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT;
+  offered.deadline = {0, 100000000};
+  rmw_publisher_t * publisher = rmw_create_publisher(
+    node, strings(), "/ns/events", &offered, &publisher_options);
+  ASSERT_NE(publisher, nullptr) << rmw_get_error_string().str;
+
+  rmw_event_t matched = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_publisher_event_init(&matched, publisher, RMW_EVENT_PUBLICATION_MATCHED),
+    RMW_RET_OK) << rmw_get_error_string().str;
+  EXPECT_EQ(matched.event_type, RMW_EVENT_PUBLICATION_MATCHED);
+  rmw_event_t incompatible = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_publisher_event_init(&incompatible, publisher, RMW_EVENT_OFFERED_QOS_INCOMPATIBLE),
+    RMW_RET_OK);
+  rmw_event_t missed = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_publisher_event_init(&missed, publisher, RMW_EVENT_OFFERED_DEADLINE_MISSED),
+    RMW_RET_OK);
+  // An event of subscriptions is not one of a publisher, nor one that
+  // is not supported at all.
+  rmw_event_t wrong = rmw_get_zero_initialized_event();
+  EXPECT_EQ(
+    rmw_publisher_event_init(&wrong, publisher, RMW_EVENT_SUBSCRIPTION_MATCHED),
+    RMW_RET_UNSUPPORTED);
+  rmw_reset_error();
+  EXPECT_EQ(
+    rmw_publisher_event_init(&wrong, publisher, RMW_EVENT_PUBLISHER_INCOMPATIBLE_TYPE),
+    RMW_RET_UNSUPPORTED);
+  rmw_reset_error();
+
+  rmw_wait_set_t * wait_set = rmw_create_wait_set(&context, 3);
+  ASSERT_NE(wait_set, nullptr);
+  // Waits until `event` is ready; false when it is not within 10 s.
+  auto happened = [&](rmw_event_t * event) {
+      void * waited[] = {event};
+      rmw_events_t events{1, waited};
+      rmw_time_t timeout{10, 0};
+      rmw_ret_t ret = rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, wait_set, &timeout);
+      return ret == RMW_RET_OK && waited[0] == event;
+    };
+  // Nothing happened yet: a wait times out and empties the set.
+  {
+    void * waited[] = {&matched, &incompatible};
+    rmw_events_t events{2, waited};
+    rmw_time_t timeout{0, 20000000};
+    EXPECT_EQ(
+      rmw_wait(nullptr, nullptr, nullptr, nullptr, &events, wait_set, &timeout),
+      RMW_RET_TIMEOUT);
+    EXPECT_EQ(waited[0], nullptr);
+    EXPECT_EQ(waited[1], nullptr);
+  }
+
+  // A reliable subscription does not fit the publisher.
+  rmw_subscription_t * strict = rmw_create_subscription(
+    node, strings(), "/ns/events", &rmw_qos_profile_default, &subscription_options);
+  ASSERT_NE(strict, nullptr) << rmw_get_error_string().str;
+  rmw_event_t requested = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_subscription_event_init(&requested, strict, RMW_EVENT_REQUESTED_QOS_INCOMPATIBLE),
+    RMW_RET_OK);
+  bool taken = false;
+  for (rmw_event_t * event : {&incompatible, &requested}) {
+    ASSERT_TRUE(happened(event));
+    rmw_qos_incompatible_event_status_t status{};
+    ASSERT_EQ(rmw_take_event(event, &status, &taken), RMW_RET_OK);
+    EXPECT_TRUE(taken);
+    EXPECT_EQ(status.total_count, 1);
+    EXPECT_EQ(status.total_count_change, 1);
+    EXPECT_EQ(status.last_policy_kind, RMW_QOS_POLICY_RELIABILITY);
+  }
+
+  // One that fits is matched; the callback set afterwards is told of it.
+  rmw_qos_profile_t fits = rmw_qos_profile_sensor_data;
+  rmw_subscription_t * subscription = rmw_create_subscription(
+    node, strings(), "/ns/events", &fits, &subscription_options);
+  ASSERT_NE(subscription, nullptr) << rmw_get_error_string().str;
+  rmw_event_t found = rmw_get_zero_initialized_event();
+  ASSERT_EQ(
+    rmw_subscription_event_init(&found, subscription, RMW_EVENT_SUBSCRIPTION_MATCHED),
+    RMW_RET_OK);
+  ASSERT_TRUE(happened(&matched));
+  ASSERT_TRUE(happened(&found));
+  static size_t calls = 0;
+  calls = 0;
+  ASSERT_EQ(
+    rmw_event_set_callback(
+      &matched, [](const void *, size_t count) {calls += count;}, nullptr),
+    RMW_RET_OK);
+  EXPECT_EQ(calls, 1u);
+  ASSERT_EQ(rmw_event_set_callback(&matched, nullptr, nullptr), RMW_RET_OK);
+  for (rmw_event_t * event : {&matched, &found}) {
+    rmw_matched_status_t status{};
+    ASSERT_EQ(rmw_take_event(event, &status, &taken), RMW_RET_OK);
+    EXPECT_EQ(status.total_count, 1u);
+    EXPECT_EQ(status.total_count_change, 1u);
+    EXPECT_EQ(status.current_count, 1u);
+    EXPECT_EQ(status.current_count_change, 1);
+  }
+
+  // The publisher writes once and then misses its deadline.
+  test_msgs::msg::Strings message;
+  ASSERT_EQ(rmw_publish(publisher, &message, nullptr), RMW_RET_OK);
+  ASSERT_TRUE(happened(&missed));
+  rmw_offered_deadline_missed_status_t late{};
+  ASSERT_EQ(rmw_take_event(&missed, &late, &taken), RMW_RET_OK);
+  EXPECT_GE(late.total_count, 1);
+  EXPECT_GE(late.total_count_change, 1);
+
+  // The subscription goes.
+  EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+  ASSERT_TRUE(happened(&matched));
+  rmw_matched_status_t status{};
+  ASSERT_EQ(rmw_take_event(&matched, &status, &taken), RMW_RET_OK);
+  EXPECT_EQ(status.total_count, 1u);
+  EXPECT_EQ(status.total_count_change, 0u);
+  EXPECT_EQ(status.current_count, 0u);
+  EXPECT_EQ(status.current_count_change, -1);
+
+  EXPECT_EQ(rmw_destroy_wait_set(wait_set), RMW_RET_OK);
+  // An event may be finished after what it is of.
+  EXPECT_EQ(rmw_destroy_subscription(node, strict), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+  for (rmw_event_t * event : {&matched, &incompatible, &missed, &requested, &found}) {
+    EXPECT_EQ(rmw_event_fini(event), RMW_RET_OK);
+    EXPECT_EQ(event->data, nullptr);
+  }
 }

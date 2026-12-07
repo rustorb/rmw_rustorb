@@ -120,12 +120,23 @@ rmw_wait(
         ready_clients.push_back(data ? data->core : nullptr);
       }
     }
+    // The events are the handles themselves (rmw_event_t *).
+    std::vector<const rrmw_event *> ready_events;
+    if (events) {
+      ready_events.reserve(events->event_count);
+      for (size_t i = 0; i < events->event_count; ++i) {
+        auto event = static_cast<const rmw_event_t *>(events->events[i]);
+        ready_events.push_back(
+          event ? static_cast<const rrmw_event *>(event->data) : nullptr);
+      }
+    }
     int32_t ready = rrmw_wait(
       static_cast<const rrmw_wait_set *>(wait_set->data),
       ready_subscriptions.data(), ready_subscriptions.size(),
       ready_guards.data(), ready_guards.size(),
       ready_services.data(), ready_services.size(),
-      ready_clients.data(), ready_clients.size(), timeout);
+      ready_clients.data(), ready_clients.size(),
+      ready_events.data(), ready_events.size(), timeout);
     if (ready < 0) {
       RMW_SET_ERROR_MSG(rrmw_last_error());
       return RMW_RET_ERROR;
@@ -150,9 +161,8 @@ rmw_wait(
         clients->clients[i] = nullptr;
       }
     }
-    // There are no events yet: none is ready.
-    if (events) {
-      for (size_t i = 0; i < events->event_count; ++i) {
+    for (size_t i = 0; i < ready_events.size(); ++i) {
+      if (!ready_events[i]) {
         events->events[i] = nullptr;
       }
     }
