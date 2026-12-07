@@ -41,12 +41,14 @@ jobs:
       - uses: actions/checkout@v4
         with:
           path: src/rmw_rustorb
-      # test_msgs: the messages of the tests. rmw_fastrtps_cpp, which the
-      # tests compare with when it is there, is in the image.
-      - name: Install curl and test_msgs
+      # test_msgs: the messages of the tests; rosbag2: a test records and
+      # plays with it. rmw_fastrtps_cpp, which the tests compare with when
+      # it is there, is in the image.
+      - name: Install curl, test_msgs and rosbag2
         run: |
           apt-get update -qq
-          apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs
+          apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs \
+            ros-${{ matrix.distro }}-rosbag2
       - uses: dtolnay/rust-toolchain@stable
       - name: colcon build
         shell: bash

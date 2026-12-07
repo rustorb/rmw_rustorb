@@ -69,7 +69,8 @@ on DDS: beyond it the oldest may be dropped.
 
 The tests ROS 2 has for every rmw implementation
 ([test_rmw_implementation](https://github.com/ros2/rmw_implementation/tree/rolling/test_rmw_implementation))
-pass with rmw_rustorb on Jazzy and Lyrical; CI runs them. To run them, build
+pass with rmw_rustorb on Jazzy and Lyrical; CI runs them. rosbag2 records and plays
+with it (`test/bag.sh`). To run them, build
 that package of the branch of the distribution in a shell where
 `install/setup.bash` of the workspace above is sourced, and run
 `ctest -R __rmw_rustorb` in its build directory.
