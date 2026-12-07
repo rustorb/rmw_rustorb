@@ -17,7 +17,7 @@ use rustorb_dds::{
     ReadCondition, Reliability, StateFilter, Subscriber, Time, WaitSet,
 };
 use rustorb_dds_ros2::node::Registration;
-use rustorb_dds_ros2::{QosProfile, RosParticipant, TypeHash, TypeLibrary, UserData};
+use rustorb_dds_ros2::{Graph, RosParticipant, TypeHash, TypeLibrary, UserData};
 
 use crate::types::{Error, MessageType};
 
@@ -104,15 +104,6 @@ impl Qos {
             lease_duration: duration(self.lease_ns),
         }
     }
-
-    /// What the graph keeps of it.
-    fn profile(&self) -> QosProfile {
-        QosProfile {
-            reliable: self.reliable,
-            transient_local: self.transient_local,
-            depth: (!self.keep_all).then_some(self.depth.max(1)),
-        }
-    }
 }
 
 /// A context: a DDS participant, which ROS 2 sees as a participant of
@@ -150,6 +141,11 @@ impl Context {
     /// The condition triggered when the graph may have changed.
     pub fn graph_condition(&self) -> &Guard {
         &self.graph
+    }
+
+    /// The ROS 2 graph as the participant sees it now.
+    pub fn graph(&self) -> Result<Graph> {
+        Ok(self.participant.graph()?)
     }
 
     fn prefix(&self) -> GuidPrefix {
@@ -247,7 +243,7 @@ impl PublisherEntity {
             true,
             dds_topic,
             &dds.dynamic_type().get_name(),
-            &qos.profile(),
+            &crate::graph::endpoint_qos(qos),
             &user_data,
         )?;
         Ok(PublisherEntity {
@@ -383,7 +379,7 @@ impl SubscriptionEntity {
             false,
             dds_topic,
             &dds.dynamic_type().get_name(),
-            &qos.profile(),
+            &crate::graph::endpoint_qos(qos),
             &user_data,
         )?;
         Ok(SubscriptionEntity {
@@ -618,6 +614,70 @@ mod tests {
                 && graph.publishers("/outer").len() == 1
                 && graph.subscriptions("/outer").len() == 1
         });
+
+        // The same as the rmw graph functions ask it, from the side of
+        // the listener: the talker is another participant's.
+        use crate::graph;
+        use std::ffi::CStr;
+        let text =
+            |p: *const std::ffi::c_char| unsafe { CStr::from_ptr(p) }.to_str().unwrap().to_string();
+        until("graph of b", || {
+            let g = b.graph().unwrap();
+            g.nodes.len() == 2 && graph::count(&g, graph::Kind::Publishers, "/outer") == 1
+        });
+        let g = b.graph().unwrap();
+        let nodes = graph::node_names(&g);
+        let row = |r: usize| (0..3).map(|c| text(nodes.get(r, c))).collect::<Vec<_>>();
+        assert_eq!(row(0), ["listener", "/ns", "/enclave"]);
+        assert_eq!(row(1), ["talker", "/", "/"]);
+        assert!(graph::has_node(&g, "/ns", "listener"));
+        assert!(!graph::has_node(&g, "/", "listener"));
+
+        let topics = graph::names_and_types(&g, graph::Kind::Topics, None, false);
+        let outer = topics
+            .0
+            .iter()
+            .position(|r| r[0].to_str() == Ok("/outer"))
+            .expect("/outer");
+        assert_eq!(topics.0[outer].len(), 2);
+        assert_eq!(text(topics.get(outer, 1)), ty.ros_name());
+        let raw = graph::names_and_types(&g, graph::Kind::Topics, None, true);
+        assert!(raw.0.iter().any(|r| r[0].to_str() == Ok("rt/outer")));
+        assert!(
+            raw.0
+                .iter()
+                .any(|r| r[0].to_str() == Ok("ros_discovery_info"))
+        );
+        let published =
+            graph::names_and_types(&g, graph::Kind::Publishers, Some(("/", "talker")), false);
+        assert_eq!(published.0.len(), 1);
+        let subscribed =
+            graph::names_and_types(&g, graph::Kind::Subscriptions, Some(("/", "talker")), false);
+        assert!(subscribed.0.is_empty());
+        assert_eq!(graph::count(&g, graph::Kind::Subscriptions, "/outer"), 1);
+        assert_eq!(graph::count(&g, graph::Kind::Publishers, "/other"), 0);
+
+        // The publisher, known by discovery alone: no history.
+        let publishers = graph::endpoints(&g, true, "/outer", false);
+        assert_eq!(publishers.len(), 1);
+        let info = publishers.get(0).unwrap();
+        assert_eq!(text(info.node_name), "talker");
+        assert_eq!(text(info.node_namespace), "/");
+        assert_eq!(text(info.type_name), ty.ros_name());
+        assert_eq!(info.gid, publisher.gid());
+        assert!(info.reliable && !info.transient_local);
+        assert_eq!(info.history, graph::HISTORY_UNKNOWN);
+        assert_eq!(info.liveliness, graph::LIVELINESS_AUTOMATIC);
+        assert_eq!(info.deadline_ns, INFINITE);
+        assert_eq!(info.lease_ns, INFINITE);
+        // The subscription is the listener's own: all of its QoS.
+        let subscriptions = graph::endpoints(&g, false, "rt/outer", true);
+        assert_eq!(subscriptions.len(), 1);
+        let info = subscriptions.get(0).unwrap();
+        assert_eq!(text(info.node_name), "listener");
+        assert!(text(info.type_name).contains("::dds_::"));
+        assert_eq!((info.history, info.depth), (graph::HISTORY_KEEP_LAST, 10));
+        assert!(graph::endpoints(&g, true, "/nothing", false).is_empty());
     }
 
     #[test]

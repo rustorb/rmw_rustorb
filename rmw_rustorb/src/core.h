@@ -203,6 +203,91 @@ int32_t rrmw_wait(
   const rrmw_guard ** guards, size_t guard_count,
   uint64_t timeout_ns);
 
+// ---- The graph (core/src/graph.rs) ----
+
+/// Rows of strings: an answer about the graph.
+typedef struct rrmw_rows rrmw_rows;
+/// The publishers or the subscriptions of a topic.
+typedef struct rrmw_endpoints rrmw_endpoints;
+
+/// What names and types, or what endpoints, are asked for.
+enum
+{
+  RRMW_TOPICS = 0,
+  RRMW_SERVICES = 1,
+  RRMW_PUBLISHERS = 2,
+  RRMW_SUBSCRIPTIONS = 3,
+  RRMW_SERVERS = 4,
+  RRMW_CLIENTS = 5,
+};
+
+enum
+{
+  RRMW_HISTORY_UNKNOWN = 0,
+  RRMW_HISTORY_KEEP_LAST = 1,
+  RRMW_HISTORY_KEEP_ALL = 2,
+};
+
+enum
+{
+  RRMW_LIVELINESS_AUTOMATIC = 0,
+  RRMW_LIVELINESS_MANUAL_BY_TOPIC = 1,
+  RRMW_LIVELINESS_OTHER = 2,
+};
+
+/// A publisher or a subscription of a topic. The strings live as long
+/// as the rrmw_endpoints it was read from.
+typedef struct rrmw_endpoint_info
+{
+  const char * node_name;
+  const char * node_namespace;
+  const char * type_name;
+  /// 0 when the endpoint announced no type hash.
+  uint8_t hash_version;
+  uint8_t hash[32];
+  uint8_t gid[16];
+  bool reliable;
+  bool transient_local;
+  /// RRMW_HISTORY_*.
+  uint8_t history;
+  /// RRMW_LIVELINESS_*.
+  uint8_t liveliness;
+  size_t depth;
+  uint64_t deadline_ns;
+  uint64_t lifespan_ns;
+  uint64_t lease_ns;
+} rrmw_endpoint_info;
+
+/// The nodes: a row of name, namespace and enclave for each. NULL when
+/// the graph cannot be read.
+rrmw_rows * rrmw_node_names(const rrmw_context * context);
+/// The names and types of `kind` (RRMW_TOPICS ... RRMW_CLIENTS; from
+/// RRMW_PUBLISHERS on a node is needed): a row of the name and then its
+/// types for each. Of one node when node_name and node_namespace are not
+/// NULL; found then says whether the graph has that node.
+rrmw_rows * rrmw_names_and_types(
+  const rrmw_context * context, uint32_t kind, const char * node_name,
+  const char * node_namespace, bool no_demangle, bool * found);
+/// How many endpoints of `kind` (RRMW_PUBLISHERS ... RRMW_CLIENTS) the
+/// topic or service has.
+bool rrmw_count(
+  const rrmw_context * context, uint32_t kind, const char * name, size_t * count);
+size_t rrmw_rows_len(const rrmw_rows * rows);
+size_t rrmw_row_len(const rrmw_rows * rows, size_t row);
+/// NULL when there is no such string.
+const char * rrmw_row_get(const rrmw_rows * rows, size_t row, size_t column);
+void rrmw_rows_free(rrmw_rows * rows);
+
+/// The publishers (writers) or the subscriptions of a ROS topic, or with
+/// no_mangle of the DDS topic of that name. NULL when the graph cannot be
+/// read.
+rrmw_endpoints * rrmw_endpoints_of(
+  const rrmw_context * context, bool writers, const char * topic, bool no_mangle);
+size_t rrmw_endpoints_len(const rrmw_endpoints * endpoints);
+bool rrmw_endpoints_get(
+  const rrmw_endpoints * endpoints, size_t index, rrmw_endpoint_info * info);
+void rrmw_endpoints_free(rrmw_endpoints * endpoints);
+
 #ifdef __cplusplus
 }
 #endif

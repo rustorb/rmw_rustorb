@@ -38,6 +38,7 @@ set_target_properties(rustorb_dds_rmw PROPERTIES IMPORTED_LOCATION "${CORE_LIB}"
 add_dependencies(rustorb_dds_rmw rustorb_dds_rmw_build)
 
 add_library(${PROJECT_NAME} SHARED
+  src/graph.cpp
   src/identifier.cpp
   src/init.cpp
   src/misc.cpp
@@ -129,6 +130,23 @@ if(BUILD_TESTING)
       GENERATE_RESULT_FOR_RETURN_CODE_ZERO
       APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
       TIMEOUT 120
+    )
+  endforeach()
+
+  # A host and a viewer of the graph with rclcpp, in the same pairings.
+  add_executable(graph test/graph.cpp)
+  target_link_libraries(graph rclcpp::rclcpp ${std_msgs_TARGETS})
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 host)
+    list(GET pair 1 viewer)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(graph_${host}_seen_by_${viewer}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/graph.sh"
+        "$<TARGET_FILE:graph>" ${host} ${viewer} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 180
     )
   endforeach()
 endif()

@@ -1,7 +1,8 @@
 // The rmw functions called as rcl calls them: a context, a node, a
-// publisher and a subscription, a wait and a take.
+// publisher and a subscription, a wait and a take, and the graph.
 
 #include <chrono>
+#include <cstring>
 #include <string>
 #include <thread>
 
@@ -10,6 +11,10 @@
 #include "rcutils/allocator.h"
 #include "rcutils/strdup.h"
 #include "rmw/error_handling.h"
+#include "rmw/get_node_info_and_types.h"
+#include "rmw/get_service_names_and_types.h"
+#include "rmw/get_topic_endpoint_info.h"
+#include "rmw/get_topic_names_and_types.h"
 #include "rmw/qos_profiles.h"
 #include "rmw/rmw.h"
 #include "rosidl_typesupport_cpp/message_type_support.hpp"
@@ -294,4 +299,184 @@ TEST(Qos, compatibility) {
       rmw_qos_profile_default, rmw_qos_profile_default, nullptr, nullptr, 0),
     RMW_RET_INVALID_ARGUMENT);
   rmw_reset_error();
+}
+
+// The graph of one participant: its own node, publisher and
+// subscription, as the graph functions tell them.
+TEST_F(Rmw, graph) {
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
+  rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
+  rmw_qos_profile_t publisher_qos = rmw_qos_profile_default;
+  publisher_qos.durability = RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL;
+  publisher_qos.depth = 7;
+  publisher_qos.deadline = {5, 0};
+  rmw_publisher_t * publisher = rmw_create_publisher(
+    node, strings(), "/ns/graph", &publisher_qos, &publisher_options);
+  ASSERT_NE(publisher, nullptr) << rmw_get_error_string().str;
+  rmw_subscription_t * subscription = rmw_create_subscription(
+    node, strings(), "/ns/graph", &rmw_qos_profile_sensor_data, &subscription_options);
+  ASSERT_NE(subscription, nullptr) << rmw_get_error_string().str;
+
+  // The nodes.
+  rcutils_string_array_t names = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t namespaces = rcutils_get_zero_initialized_string_array();
+  rcutils_string_array_t enclaves = rcutils_get_zero_initialized_string_array();
+  ASSERT_EQ(rmw_get_node_names(node, &names, &namespaces), RMW_RET_OK);
+  ASSERT_EQ(names.size, 1u);
+  EXPECT_STREQ(names.data[0], "test_rmw");
+  EXPECT_STREQ(namespaces.data[0], "/ns");
+  // Not into arrays that hold something.
+  EXPECT_EQ(rmw_get_node_names(node, &names, &namespaces), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(rcutils_string_array_fini(&names), RCUTILS_RET_OK);
+  EXPECT_EQ(rcutils_string_array_fini(&namespaces), RCUTILS_RET_OK);
+  ASSERT_EQ(
+    rmw_get_node_names_with_enclaves(node, &names, &namespaces, &enclaves), RMW_RET_OK);
+  ASSERT_EQ(enclaves.size, 1u);
+  EXPECT_STREQ(names.data[0], "test_rmw");
+  EXPECT_STREQ(enclaves.data[0], "/");
+  EXPECT_EQ(rcutils_string_array_fini(&names), RCUTILS_RET_OK);
+  EXPECT_EQ(rcutils_string_array_fini(&namespaces), RCUTILS_RET_OK);
+  EXPECT_EQ(rcutils_string_array_fini(&enclaves), RCUTILS_RET_OK);
+  EXPECT_EQ(rmw_get_node_names(nullptr, &names, &namespaces), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+
+  // How many.
+  size_t count = 99;
+  ASSERT_EQ(rmw_count_publishers(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 1u);
+  ASSERT_EQ(rmw_count_subscribers(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 1u);
+  ASSERT_EQ(rmw_count_publishers(node, "/ns/nothing", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 0u);
+  ASSERT_EQ(rmw_count_clients(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 0u);
+  ASSERT_EQ(rmw_count_services(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 0u);
+  EXPECT_EQ(rmw_count_publishers(node, "not/qualified", &count), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(rmw_count_publishers(node, "/ns/graph", nullptr), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+
+  // The topics and their types.
+  auto find = [](const rmw_names_and_types_t & all, const char * name) -> const char * {
+      for (size_t i = 0; i < all.names.size; ++i) {
+        if (std::string(all.names.data[i]) == name && all.types[i].size == 1) {
+          return all.types[i].data[0];
+        }
+      }
+      return nullptr;
+    };
+  rmw_names_and_types_t topics = rmw_get_zero_initialized_names_and_types();
+  ASSERT_EQ(rmw_get_topic_names_and_types(node, &allocator, false, &topics), RMW_RET_OK);
+  EXPECT_STREQ(find(topics, "/ns/graph"), "test_msgs/msg/Strings");
+  EXPECT_EQ(
+    rmw_get_topic_names_and_types(node, &allocator, false, &topics),
+    RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(rmw_names_and_types_fini(&topics), RMW_RET_OK);
+  // As DDS names them.
+  ASSERT_EQ(rmw_get_topic_names_and_types(node, &allocator, true, &topics), RMW_RET_OK);
+  EXPECT_STREQ(find(topics, "rt/ns/graph"), "test_msgs::msg::dds_::Strings_");
+  EXPECT_EQ(rmw_names_and_types_fini(&topics), RMW_RET_OK);
+  // No services yet: an empty answer.
+  ASSERT_EQ(rmw_get_service_names_and_types(node, &allocator, &topics), RMW_RET_OK);
+  EXPECT_EQ(topics.names.size, 0u);
+  EXPECT_EQ(rmw_names_and_types_fini(&topics), RMW_RET_OK);
+
+  // Of one node.
+  ASSERT_EQ(
+    rmw_get_publisher_names_and_types_by_node(
+      node, &allocator, "test_rmw", "/ns", false, &topics), RMW_RET_OK);
+  EXPECT_EQ(topics.names.size, 1u);
+  EXPECT_STREQ(find(topics, "/ns/graph"), "test_msgs/msg/Strings");
+  EXPECT_EQ(rmw_names_and_types_fini(&topics), RMW_RET_OK);
+  ASSERT_EQ(
+    rmw_get_subscriber_names_and_types_by_node(
+      node, &allocator, "test_rmw", "/ns", true, &topics), RMW_RET_OK);
+  EXPECT_STREQ(find(topics, "rt/ns/graph"), "test_msgs::msg::dds_::Strings_");
+  EXPECT_EQ(rmw_names_and_types_fini(&topics), RMW_RET_OK);
+  ASSERT_EQ(
+    rmw_get_service_names_and_types_by_node(node, &allocator, "test_rmw", "/ns", &topics),
+    RMW_RET_OK);
+  EXPECT_EQ(topics.names.size, 0u);
+  ASSERT_EQ(
+    rmw_get_client_names_and_types_by_node(node, &allocator, "test_rmw", "/ns", &topics),
+    RMW_RET_OK);
+  EXPECT_EQ(topics.names.size, 0u);
+  EXPECT_EQ(
+    rmw_get_publisher_names_and_types_by_node(
+      node, &allocator, "nobody", "/ns", false, &topics), RMW_RET_NODE_NAME_NON_EXISTENT);
+  rmw_reset_error();
+  EXPECT_EQ(
+    rmw_get_publisher_names_and_types_by_node(
+      node, &allocator, "not a name", "/ns", false, &topics), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(
+    rmw_get_publisher_names_and_types_by_node(
+      node, &allocator, "test_rmw", "no_slash", false, &topics), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+
+  // Who publishes and who subscribes.
+  rmw_gid_t gid;
+  ASSERT_EQ(rmw_get_gid_for_publisher(publisher, &gid), RMW_RET_OK);
+  rmw_topic_endpoint_info_array_t info = rmw_get_zero_initialized_topic_endpoint_info_array();
+  ASSERT_EQ(
+    rmw_get_publishers_info_by_topic(node, &allocator, "/ns/graph", false, &info), RMW_RET_OK);
+  ASSERT_EQ(info.size, 1u);
+  const rmw_topic_endpoint_info_t & p = info.info_array[0];
+  EXPECT_STREQ(p.node_name, "test_rmw");
+  EXPECT_STREQ(p.node_namespace, "/ns");
+  EXPECT_STREQ(p.topic_type, "test_msgs/msg/Strings");
+  EXPECT_EQ(p.endpoint_type, RMW_ENDPOINT_PUBLISHER);
+  EXPECT_EQ(std::memcmp(p.endpoint_gid, gid.data, 16), 0);
+  const rosidl_type_hash_t * hash = strings()->get_type_hash_func(strings());
+  EXPECT_EQ(p.topic_type_hash.version, hash->version);
+  EXPECT_EQ(std::memcmp(p.topic_type_hash.value, hash->value, sizeof(hash->value)), 0);
+  EXPECT_EQ(p.qos_profile.reliability, RMW_QOS_POLICY_RELIABILITY_RELIABLE);
+  EXPECT_EQ(p.qos_profile.durability, RMW_QOS_POLICY_DURABILITY_TRANSIENT_LOCAL);
+  EXPECT_EQ(p.qos_profile.history, RMW_QOS_POLICY_HISTORY_KEEP_LAST);
+  EXPECT_EQ(p.qos_profile.depth, 7u);
+  EXPECT_EQ(p.qos_profile.deadline.sec, 5u);
+  EXPECT_EQ(p.qos_profile.liveliness, RMW_QOS_POLICY_LIVELINESS_AUTOMATIC);
+  EXPECT_EQ(
+    rmw_get_publishers_info_by_topic(node, &allocator, "/ns/graph", false, &info),
+    RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(rmw_topic_endpoint_info_array_fini(&info, &allocator), RMW_RET_OK);
+  // By the name on DDS: the type as DDS names it.
+  ASSERT_EQ(
+    rmw_get_subscriptions_info_by_topic(node, &allocator, "rt/ns/graph", true, &info),
+    RMW_RET_OK);
+  ASSERT_EQ(info.size, 1u);
+  EXPECT_STREQ(info.info_array[0].topic_type, "test_msgs::msg::dds_::Strings_");
+  EXPECT_EQ(info.info_array[0].endpoint_type, RMW_ENDPOINT_SUBSCRIPTION);
+  EXPECT_EQ(
+    info.info_array[0].qos_profile.reliability, RMW_QOS_POLICY_RELIABILITY_BEST_EFFORT);
+  EXPECT_EQ(rmw_topic_endpoint_info_array_fini(&info, &allocator), RMW_RET_OK);
+  // A topic nobody has: an empty answer.
+  ASSERT_EQ(
+    rmw_get_subscriptions_info_by_topic(node, &allocator, "/ns/nothing", false, &info),
+    RMW_RET_OK);
+  EXPECT_EQ(info.size, 0u);
+
+  // The graph changed when the endpoints were made: its guard condition
+  // wakes a wait.
+  const rmw_guard_condition_t * graph_guard = rmw_node_get_graph_guard_condition(node);
+  rmw_wait_set_t * wait_set = rmw_create_wait_set(&context, 1);
+  ASSERT_NE(wait_set, nullptr);
+  void * guards[] = {graph_guard->data};
+  rmw_guard_conditions_t guard_conditions{1, guards};
+  rmw_time_t timeout{10, 0};
+  EXPECT_EQ(
+    rmw_wait(nullptr, &guard_conditions, nullptr, nullptr, nullptr, wait_set, &timeout),
+    RMW_RET_OK);
+  EXPECT_NE(guards[0], nullptr);
+  EXPECT_EQ(rmw_destroy_wait_set(wait_set), RMW_RET_OK);
+
+  EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+  ASSERT_EQ(rmw_count_publishers(node, "/ns/graph", &count), RMW_RET_OK);
+  EXPECT_EQ(count, 0u);
 }

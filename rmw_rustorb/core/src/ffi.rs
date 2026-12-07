@@ -12,6 +12,7 @@ use crate::entities::{
     Context, Guard, INFINITE, MessageInfo, NewMessageCallback, Node, PublisherEntity, Qos,
     SubscriptionEntity, WaitSetEntity,
 };
+use crate::graph::{self, EndpointInfo, Endpoints, Kind, Rows};
 use crate::types::{MessageType, TypeDesc};
 
 thread_local! {
@@ -574,4 +575,210 @@ pub unsafe extern "C" fn rrmw_wait(
         }
     }
     i32::from(ready)
+}
+
+// ---- The graph ----
+
+/// The graph of `ctx`, or the reason kept and `None`.
+unsafe fn graph_of(ctx: *const Context) -> Option<rustorb_dds_ros2::Graph> {
+    match unsafe { &*ctx }.graph() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            set_error(e);
+            None
+        }
+    }
+}
+
+/// The nodes of the graph: a row of name, namespace and enclave for
+/// each. Null when the graph cannot be read. Freed with
+/// [`rrmw_rows_free`].
+///
+/// # Safety
+///
+/// `ctx` must be a context.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_node_names(ctx: *const Context) -> *mut Rows {
+    match unsafe { graph_of(ctx) } {
+        Some(g) => Box::into_raw(Box::new(graph::node_names(&g))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// The names and types of `kind` (0 topics, 1 services, 2 publishers,
+/// 3 subscriptions, 4 servers, 5 clients; 2 to 5 need a node): a row of
+/// the name and then its types for each. Of the node `node_name` in
+/// `node_namespace` when these are not null; `found` then tells whether
+/// the graph has that node. Null when the graph cannot be read. Freed
+/// with [`rrmw_rows_free`].
+///
+/// # Safety
+///
+/// `ctx` must be a context, `node_name` and `node_namespace` C strings
+/// or both null, `found` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_names_and_types(
+    ctx: *const Context,
+    kind: u32,
+    node_name: *const c_char,
+    node_namespace: *const c_char,
+    no_demangle: bool,
+    found: *mut bool,
+) -> *mut Rows {
+    let Some(kind) = Kind::from_u32(kind) else {
+        set_error("names and types: unknown kind");
+        return std::ptr::null_mut();
+    };
+    let Some(g) = (unsafe { graph_of(ctx) }) else {
+        return std::ptr::null_mut();
+    };
+    let node = (!node_name.is_null() && !node_namespace.is_null())
+        .then(|| unsafe { (text(node_namespace), text(node_name)) });
+    let node = node.as_ref().map(|(ns, n)| (ns.as_ref(), n.as_ref()));
+    unsafe { *found = node.is_none_or(|(ns, n)| graph::has_node(&g, ns, n)) };
+    Box::into_raw(Box::new(graph::names_and_types(
+        &g,
+        kind,
+        node,
+        no_demangle,
+    )))
+}
+
+/// How many endpoints of `kind` (2 publishers, 3 subscriptions,
+/// 4 servers, 5 clients) the topic or service `name` has.
+///
+/// # Safety
+///
+/// `ctx` must be a context, `name` a C string, `count` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_count(
+    ctx: *const Context,
+    kind: u32,
+    name: *const c_char,
+    count: *mut usize,
+) -> bool {
+    let Some(kind) = Kind::from_u32(kind) else {
+        set_error("count: unknown kind");
+        return false;
+    };
+    let Some(g) = (unsafe { graph_of(ctx) }) else {
+        return false;
+    };
+    unsafe { *count = graph::count(&g, kind, &text(name)) };
+    true
+}
+
+/// How many rows.
+///
+/// # Safety
+///
+/// `rows` must be rows of this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_rows_len(rows: *const Rows) -> usize {
+    unsafe { &*rows }.0.len()
+}
+
+/// How many strings row `row` has.
+///
+/// # Safety
+///
+/// `rows` must be rows of this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_row_len(rows: *const Rows, row: usize) -> usize {
+    unsafe { &*rows }.0.get(row).map_or(0, Vec::len)
+}
+
+/// The string `column` of row `row`, valid until the rows are freed.
+/// Null when there is none.
+///
+/// # Safety
+///
+/// `rows` must be rows of this library.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_row_get(
+    rows: *const Rows,
+    row: usize,
+    column: usize,
+) -> *const c_char {
+    unsafe { &*rows }.get(row, column)
+}
+
+/// Frees rows. Null is ignored.
+///
+/// # Safety
+///
+/// `rows` must be rows of this library, not used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_rows_free(rows: *mut Rows) {
+    if !rows.is_null() {
+        drop(unsafe { Box::from_raw(rows) });
+    }
+}
+
+/// The publishers (`writers`) or the subscriptions of the ROS 2 topic
+/// `topic`, or with `no_mangle` of the DDS topic `topic`. Null when the
+/// graph cannot be read. Freed with [`rrmw_endpoints_free`].
+///
+/// # Safety
+///
+/// `ctx` must be a context, `topic` a C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_endpoints_of(
+    ctx: *const Context,
+    writers: bool,
+    topic: *const c_char,
+    no_mangle: bool,
+) -> *mut Endpoints {
+    match unsafe { graph_of(ctx) } {
+        Some(g) => Box::into_raw(Box::new(graph::endpoints(
+            &g,
+            writers,
+            &unsafe { text(topic) },
+            no_mangle,
+        ))),
+        None => std::ptr::null_mut(),
+    }
+}
+
+/// How many endpoints.
+///
+/// # Safety
+///
+/// `endpoints` must come from [`rrmw_endpoints_of`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_endpoints_len(endpoints: *const Endpoints) -> usize {
+    unsafe { &*endpoints }.len()
+}
+
+/// Writes the endpoint `index` to `info`; false when there is none. The
+/// strings of `info` are valid until the endpoints are freed.
+///
+/// # Safety
+///
+/// `endpoints` must come from [`rrmw_endpoints_of`], `info` be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_endpoints_get(
+    endpoints: *const Endpoints,
+    index: usize,
+    info: *mut EndpointInfo,
+) -> bool {
+    match unsafe { &*endpoints }.get(index) {
+        Some(e) => {
+            unsafe { info.write(e) };
+            true
+        }
+        None => false,
+    }
+}
+
+/// Frees endpoints. Null is ignored.
+///
+/// # Safety
+///
+/// `endpoints` must come from [`rrmw_endpoints_of`], not used after.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_endpoints_free(endpoints: *mut Endpoints) {
+    if !endpoints.is_null() {
+        drop(unsafe { Box::from_raw(endpoints) });
+    }
 }

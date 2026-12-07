@@ -18,7 +18,7 @@ plan and the progress are in
 | Publishers, subscriptions | yes: messages and serialized messages, QoS (reliability, durability, history, deadline, lifespan, liveliness) |
 | Wait sets, guard conditions | yes; the callback for new messages too |
 | Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
-| Graph (`rmw_get_node_names`, `rmw_count_publishers`, ...) | not yet (the nodes and endpoints are announced, and seen by other implementations) |
+| Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition. Not yet: the servers and clients of a service (`rmw_get_servers_info_by_service`, Lyrical) |
 | Services, clients | not yet |
 | Events (QoS events, matched) | not yet |
 | Content filters | no: every message is given, and rcl is told |
