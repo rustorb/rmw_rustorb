@@ -7,6 +7,7 @@
 use std::ffi::{CStr, c_char};
 
 pub mod entities;
+pub mod events;
 pub mod ffi;
 pub mod graph;
 pub mod services;

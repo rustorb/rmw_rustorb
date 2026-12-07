@@ -193,11 +193,57 @@ rrmw_guard * rrmw_guard_new(void);
 void rrmw_guard_free(rrmw_guard * guard);
 void rrmw_guard_trigger(const rrmw_guard * guard);
 
+// ---- Events (core/src/events.rs) ----
+
+/// An event of a publisher or a subscription.
+typedef struct rrmw_event rrmw_event;
+
+/// The kinds of events; from RRMW_EVENT_LIVELINESS_LOST on, of
+/// publishers.
+enum
+{
+  RRMW_EVENT_LIVELINESS_CHANGED = 0,
+  RRMW_EVENT_REQUESTED_DEADLINE_MISSED = 1,
+  RRMW_EVENT_REQUESTED_QOS_INCOMPATIBLE = 2,
+  RRMW_EVENT_MESSAGE_LOST = 3,
+  RRMW_EVENT_SUBSCRIPTION_MATCHED = 4,
+  RRMW_EVENT_LIVELINESS_LOST = 5,
+  RRMW_EVENT_OFFERED_DEADLINE_MISSED = 6,
+  RRMW_EVENT_OFFERED_QOS_INCOMPATIBLE = 7,
+  RRMW_EVENT_PUBLICATION_MATCHED = 8,
+};
+
+/// The status of an event: the counts its kind has, the others 0. The
+/// changes are since the last take.
+typedef struct rrmw_event_status
+{
+  uint64_t total_count;
+  uint64_t total_count_change;
+  /// Matched: how many now. Liveliness changed: how many alive.
+  uint64_t current_count;
+  int64_t current_count_change;
+  uint64_t not_alive_count;
+  int64_t not_alive_count_change;
+  /// The id DDS gives the last policy that did not fit, 0 for none.
+  uint32_t last_policy_id;
+} rrmw_event_status;
+
+/// NULL when the kind is not one of a publisher (of a subscription).
+rrmw_event * rrmw_publisher_event(const rrmw_publisher * publisher, uint32_t kind);
+rrmw_event * rrmw_subscription_event(const rrmw_subscription * subscription, uint32_t kind);
+/// An event may be freed after its publisher or subscription.
+void rrmw_event_free(rrmw_event * event);
+/// The status, after which the event is not ready until it happens again.
+void rrmw_event_take(const rrmw_event * event, rrmw_event_status * status);
+void rrmw_event_set_callback(
+  const rrmw_event * event,
+  void (* callback)(const void * user_data, size_t count), const void * user_data);
+
 rrmw_wait_set * rrmw_wait_set_new(void);
 void rrmw_wait_set_free(rrmw_wait_set * wait_set);
 /// Waits until a subscription has a message, a service a request, a
-/// client a response or a guard condition is triggered, at most
-/// timeout_ns. On return the entries that are not ready are NULL, and the
+/// client a response, an event happened or a guard condition is
+/// triggered, at most timeout_ns. On return the entries that are not ready are NULL, and the
 /// guard conditions left are not triggered any more. 1: something is
 /// ready; 0: nothing; -1: an error.
 int32_t rrmw_wait(
@@ -206,6 +252,7 @@ int32_t rrmw_wait(
   const rrmw_guard ** guards, size_t guard_count,
   const rrmw_service ** services, size_t service_count,
   const rrmw_client ** clients, size_t client_count,
+  const rrmw_event ** events, size_t event_count,
   uint64_t timeout_ns);
 
 // ---- Services and clients (core/src/services.rs) ----

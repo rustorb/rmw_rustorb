@@ -14,11 +14,12 @@ use std::time::{Duration, Instant};
 use rustorb_dds::{
     DataReader, DataReaderQos, DataWriter, DataWriterQos, DurabilityKind, GuardCondition,
     GuidPrefix, History, Liveliness, LivelinessKind, ParticipantConfig, Publisher, RawSample,
-    ReadCondition, Reliability, StateFilter, Subscriber, Time, WaitSet,
+    ReadCondition, Reliability, StateFilter, StatusMask, Subscriber, Time, WaitSet,
 };
 use rustorb_dds_ros2::node::Registration;
 use rustorb_dds_ros2::{Graph, RosParticipant, TypeHash, TypeLibrary, UserData};
 
+use crate::events::{EventEntity, EventKind, Events, ReaderEvents, WriterEvents};
 use crate::services::{ClientEntity, ServiceEntity};
 use crate::types::{Error, MessageType};
 
@@ -202,6 +203,7 @@ impl Node {
 pub struct PublisherEntity {
     writer: DataWriter<RawSample>,
     ty: Arc<MessageType>,
+    events: Arc<Events>,
     _registration: Registration,
 }
 
@@ -220,7 +222,8 @@ impl PublisherEntity {
             .participant
             .participant()
             .create_raw_topic(dds_topic, dds.dynamic_type())?;
-        let writer = ctx.publisher.create_datawriter_with_qos(
+        let events = Events::new();
+        let writer = ctx.publisher.create_datawriter_with_listener(
             &topic,
             DataWriterQos {
                 reliability: qos.reliability(),
@@ -232,6 +235,10 @@ impl PublisherEntity {
                 user_data: user_data.clone(),
                 ..DataWriterQos::default()
             },
+            // From its making: a subscription already known is matched
+            // at once.
+            WriterEvents(events.clone()),
+            StatusMask::ALL,
         )?;
         let registration = node.node.register_endpoint(
             writer.guid(),
@@ -244,6 +251,7 @@ impl PublisherEntity {
         Ok(PublisherEntity {
             writer,
             ty,
+            events,
             _registration: registration,
         })
     }
@@ -288,6 +296,18 @@ impl PublisherEntity {
     pub fn assert_liveliness(&self) -> Result<()> {
         Ok(self.writer.assert_liveliness()?)
     }
+
+    /// Its event of `kind`. `None` when `kind` is of subscriptions.
+    pub fn event(&self, kind: EventKind) -> Option<EventEntity> {
+        kind.of_publisher()
+            .then(|| EventEntity::new(&self.events, kind))
+    }
+}
+
+impl Drop for PublisherEntity {
+    fn drop(&mut self) {
+        self.writer.clear_listener();
+    }
 }
 
 /// What is known of a message taken.
@@ -329,6 +349,7 @@ pub struct SubscriptionEntity {
     /// Set when the publications of this participant are to be left out.
     ignore: Option<GuidPrefix>,
     listener: Arc<Mutex<Listener>>,
+    events: Arc<Events>,
     _registration: Registration,
 }
 
@@ -348,7 +369,9 @@ impl SubscriptionEntity {
             .participant
             .participant()
             .create_raw_topic(dds_topic, dds.dynamic_type())?;
-        let reader = ctx.subscriber.create_datareader_with_qos(
+        let listener = Arc::new(Mutex::new(Listener::default()));
+        let events = Events::new();
+        let reader = ctx.subscriber.create_datareader_with_listener(
             &topic,
             DataReaderQos {
                 reliability: qos.reliability(),
@@ -359,16 +382,14 @@ impl SubscriptionEntity {
                 user_data: user_data.clone(),
                 ..DataReaderQos::default()
             },
+            // From its making: a publisher already known is matched at
+            // once.
+            ReaderEvents {
+                events: events.clone(),
+                messages: listener.clone(),
+            },
+            StatusMask::ALL,
         )?;
-        let listener = Arc::new(Mutex::new(Listener::default()));
-        let l = listener.clone();
-        reader.on_data_available(move |_| {
-            let mut l = l.lock().unwrap_or_else(|e| e.into_inner());
-            match l.callback {
-                Some((f, user_data)) => unsafe { f(user_data as *const c_void, 1) },
-                None => l.unread = l.unread.saturating_add(1),
-            }
-        });
         let registration = node.node.register_endpoint(
             reader.guid(),
             false,
@@ -383,8 +404,14 @@ impl SubscriptionEntity {
             ty,
             ignore: ignore_local_publications.then(|| ctx.prefix()),
             listener,
+            events,
             _registration: registration,
         })
+    }
+
+    /// Its event of `kind`. `None` when `kind` is of publishers.
+    pub fn event(&self, kind: EventKind) -> Option<EventEntity> {
+        (!kind.of_publisher()).then(|| EventEntity::new(&self.events, kind))
     }
 
     /// Takes the next message, as its payload.
@@ -482,7 +509,8 @@ impl WaitSetEntity {
     }
 
     /// Waits until a subscription has a message, a service a request, a
-    /// client a response or a guard condition is triggered, or `timeout`
+    /// client a response, an event happened or a guard condition is
+    /// triggered, or `timeout`
     /// passes (`None`: without end). Then each entry that is not ready
     /// is set to `None`; a guard condition that is, is no longer
     /// triggered. False when nothing is ready.
@@ -492,8 +520,12 @@ impl WaitSetEntity {
         guards: &mut [Option<&Guard>],
         services: &mut [Option<&ServiceEntity>],
         clients: &mut [Option<&ClientEntity>],
+        events: &mut [Option<&EventEntity>],
         timeout: Option<Duration>,
     ) -> Result<bool> {
+        for e in events.iter().flatten() {
+            self.wait_set.attach_condition(e.condition())?;
+        }
         for s in subscriptions.iter().flatten() {
             self.wait_set.attach_condition(&s.condition)?;
         }
@@ -537,7 +569,8 @@ impl WaitSetEntity {
                 .iter()
                 .flatten()
                 .any(|s| s.condition.trigger_value())
-                || guards.iter().flatten().any(|g| g.0.trigger_value());
+                || guards.iter().flatten().any(|g| g.0.trigger_value())
+                || events.iter().flatten().any(|e| e.ready());
             if other || end.is_some_and(|e| Instant::now() >= e) {
                 break waited;
             }
@@ -579,6 +612,14 @@ impl WaitSetEntity {
                 *g = None;
             }
         }
+        // An event stays ready until it is taken.
+        for e in events.iter_mut() {
+            if e.is_some_and(|e| e.ready()) {
+                ready = true;
+            } else {
+                *e = None;
+            }
+        }
         // Each triggered condition once, also when it is in the set
         // twice.
         for g in guards.iter().flatten() {
@@ -591,6 +632,7 @@ impl WaitSetEntity {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::events::EventStatus;
     use crate::types::tests::{Outer, outer_type, sample};
 
     const QOS: Qos = Qos {
@@ -618,6 +660,111 @@ mod tests {
     }
 
     #[test]
+    fn events_of_matches_qos_and_deadlines() {
+        let ty = outer_type();
+        let a = Context::new(domain(5), "").unwrap();
+        let b = Context::new(domain(5), "").unwrap();
+        let talker = Node::new(&a, "talker", "/").unwrap();
+        let listener = Node::new(&b, "listener", "/").unwrap();
+        // A deadline of 100 ms, and a best-effort publisher.
+        let offered = Qos {
+            reliable: false,
+            deadline_ns: 100_000_000,
+            ..QOS
+        };
+        let publisher = PublisherEntity::new(&talker, ty.clone(), "rt/events", &offered).unwrap();
+        assert!(publisher.event(EventKind::SubscriptionMatched).is_none());
+        let matched = publisher.event(EventKind::PublicationMatched).unwrap();
+        let incompatible = publisher.event(EventKind::OfferedQosIncompatible).unwrap();
+        let missed = publisher.event(EventKind::OfferedDeadlineMissed).unwrap();
+        assert!(!matched.ready());
+        assert_eq!(matched.take(), EventStatus::default());
+
+        // A subscription that asks for reliable does not fit.
+        let strict =
+            SubscriptionEntity::new(&listener, ty.clone(), "rt/events", &QOS, false).unwrap();
+        assert!(strict.event(EventKind::PublicationMatched).is_none());
+        let requested = strict.event(EventKind::RequestedQosIncompatible).unwrap();
+        let wait_set = WaitSetEntity::new();
+        let mut events = [Some(&incompatible), Some(&matched), Some(&requested)];
+        // Both sides may not have found it at the same wait.
+        until("incompatible", || {
+            let mut e = [Some(&incompatible), Some(&requested)];
+            let _ = wait_set.wait(
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut [],
+                &mut e,
+                Some(Duration::from_millis(100)),
+            );
+            incompatible.ready() && requested.ready()
+        });
+        assert!(
+            wait_set
+                .wait(
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    &mut events,
+                    Some(Duration::ZERO)
+                )
+                .unwrap()
+        );
+        assert!(events[0].is_some() && events[1].is_none() && events[2].is_some());
+        for e in [&incompatible, &requested] {
+            let status = e.take();
+            assert_eq!((status.total_count, status.total_count_change), (1, 1));
+            // RELIABILITY.
+            assert_eq!(status.last_policy_id, 11);
+            assert!(!e.ready());
+            assert_eq!(e.take().total_count_change, 0);
+        }
+
+        // One that fits is matched, and counted by a callback set later.
+        let fits = Qos {
+            reliable: false,
+            deadline_ns: 200_000_000,
+            ..QOS
+        };
+        let subscription =
+            SubscriptionEntity::new(&listener, ty.clone(), "rt/events", &fits, false).unwrap();
+        let found = subscription.event(EventKind::SubscriptionMatched).unwrap();
+        until("matched", || matched.ready() && found.ready());
+        static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        unsafe extern "C" fn count(_: *const c_void, n: usize) {
+            CALLS.fetch_add(n, std::sync::atomic::Ordering::SeqCst);
+        }
+        matched.set_callback(Some((count, std::ptr::null())));
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 1);
+        let status = matched.take();
+        assert_eq!((status.total_count, status.total_count_change), (1, 1));
+        assert_eq!((status.current_count, status.current_count_change), (1, 1));
+
+        // Nothing is written: both miss their deadlines.
+        let late = subscription
+            .event(EventKind::RequestedDeadlineMissed)
+            .unwrap();
+        let message = sample();
+        unsafe { publisher.publish((&raw const message).cast()) }.unwrap();
+        until("deadlines", || missed.ready() && late.ready());
+        assert!(missed.take().total_count >= 1);
+        assert!(late.take().total_count >= 1);
+
+        // The subscription goes: no longer matched.
+        drop(subscription);
+        until("unmatched", || matched.ready());
+        let status = matched.take();
+        assert_eq!((status.total_count, status.total_count_change), (1, 0));
+        assert_eq!((status.current_count, status.current_count_change), (0, -1));
+        assert_eq!(CALLS.load(std::sync::atomic::Ordering::SeqCst), 2);
+        // An event outlives what it is of.
+        drop(strict);
+        assert_eq!(found.take().total_count, 1);
+    }
+
+    #[test]
     fn publishes_and_takes() {
         let ty = outer_type();
         let a = Context::new(domain(0), "").unwrap();
@@ -638,6 +785,7 @@ mod tests {
                 &mut [],
                 &mut [],
                 &mut [],
+                &mut [],
                 Some(Duration::ZERO),
             )
             .unwrap();
@@ -649,6 +797,7 @@ mod tests {
         let ready = wait_set
             .wait(
                 &mut subscriptions,
+                &mut [],
                 &mut [],
                 &mut [],
                 &mut [],
@@ -770,6 +919,7 @@ mod tests {
                 &mut [],
                 &mut [Some(&service)],
                 &mut [Some(&client)],
+                &mut [],
                 Some(Duration::from_millis(30)),
             )
             .unwrap();
@@ -788,6 +938,7 @@ mod tests {
                     &mut [],
                     &mut [],
                     &mut services,
+                    &mut [],
                     &mut [],
                     Some(Duration::from_secs(20)),
                 )
@@ -818,6 +969,7 @@ mod tests {
                     &mut [],
                     &mut [],
                     &mut clients,
+                    &mut [],
                     Some(Duration::from_secs(20)),
                 )
                 .unwrap();
@@ -892,6 +1044,7 @@ mod tests {
                 &mut guards,
                 &mut [],
                 &mut [],
+                &mut [],
                 Some(Duration::from_millis(50)),
             )
             .unwrap();
@@ -906,7 +1059,7 @@ mod tests {
         let mut guards = [Some(&first), Some(&second)];
         assert!(
             wait_set
-                .wait(&mut [], &mut guards, &mut [], &mut [], None)
+                .wait(&mut [], &mut guards, &mut [], &mut [], &mut [], None)
                 .unwrap()
         );
         assert!(guards[0].is_none() && guards[1].is_some());
@@ -915,7 +1068,14 @@ mod tests {
         let mut guards = [Some(&first), Some(&second)];
         assert!(
             !wait_set
-                .wait(&mut [], &mut guards, &mut [], &mut [], Some(Duration::ZERO))
+                .wait(
+                    &mut [],
+                    &mut guards,
+                    &mut [],
+                    &mut [],
+                    &mut [],
+                    Some(Duration::ZERO)
+                )
                 .unwrap()
         );
     }

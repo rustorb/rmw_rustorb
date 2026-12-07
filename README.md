@@ -3,14 +3,13 @@
 The ROS 2 middleware interface (rmw) implemented with
 [rustorb-dds](https://github.com/rustorb/rustorb-dds), a DDS written in Rust.
 
-**Status: topics, services and actions work; QoS events are to come.**
-Nodes written with rclcpp and rclpy, as they are made by default (with
-their parameter services and their type description service), talk to each
-other with rmw_rustorb on both sides and with rmw_fastrtps_cpp on either
-side: topics, services, parameters and actions. The `ros2` command line
-tools run with it (`ros2 topic`, `service`, `param`, `node`, `action`).
-rclcpp on Lyrical warns once per node that events are not supported yet.
-The plan and the progress are in
+**Status: topics, services, actions and QoS events work.** Nodes written
+with rclcpp and rclpy, as they are made by default (with their parameter
+services and their type description service), talk to each other with
+rmw_rustorb on both sides and with rmw_fastrtps_cpp on either side:
+topics, services, parameters and actions. The `ros2` command line tools
+run with it (`ros2 topic`, `service`, `param`, `node`, `action`). The plan
+and the progress are in
 [rustorb/rustorb-dds#157](https://github.com/rustorb/rustorb-dds/issues/157).
 
 | | |
@@ -21,7 +20,7 @@ The plan and the progress are in
 | Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
 | Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic and who serves and calls a service (Lyrical) with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition |
 | Services, clients | yes: requests and responses with their sequence numbers and timestamps, `rmw_service_server_is_available`, the callbacks for new requests and responses; and so parameters and actions |
-| Events (QoS events, matched) | not yet |
+| Events | yes: deadline missed, liveliness lost and changed, incompatible QoS, matched, message lost, with their callbacks. No: the incompatible type events (DDS matches by the name of the type, and rclcpp on Lyrical says once per endpoint that it cannot add that handler) |
 | Content filters | no: every message is given, and rcl is told |
 | Loaned messages, network flow endpoints, dynamic messages | no |
 
