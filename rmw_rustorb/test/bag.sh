@@ -21,7 +21,8 @@ trap 'rm -rf "$dir"' EXIT
 
 # The talker starts once the recorder subscribed, and ends when all is
 # acknowledged.
-ros2 bag record -o "$dir/bag" /chatter &
+# The topics by --topics: Rolling has no other way, Jazzy has both.
+ros2 bag record -o "$dir/bag" --topics /chatter &
 recording=$!
 "$binary" talk $count
 talked=$?
