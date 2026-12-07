@@ -21,7 +21,7 @@ and the progress are in
 | Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
 | Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic and who serves and calls a service (Lyrical) with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition |
 | Services, clients | yes: requests and responses with their sequence numbers and timestamps, `rmw_service_server_is_available`, the callbacks for new requests and responses; and so parameters and actions |
-| Events | yes: deadline missed, liveliness lost and changed, incompatible QoS, matched, message lost, with their callbacks. No: the incompatible type events (DDS matches by the name of the type, and rclcpp on Lyrical says once per endpoint that it cannot add that handler) |
+| Events | yes: deadline missed, liveliness lost and changed, incompatible QoS, matched, message lost, incompatible type (told to every publisher and subscription of the topic in the context, when another context has the topic with another type), with their callbacks |
 | Content filters | yes: given with the subscription, or set, changed and removed later; an expression as of a DDS content filtered topic, which the subscription applies to what it receives |
 | Loaned messages, network flow endpoints, dynamic messages | no |
 

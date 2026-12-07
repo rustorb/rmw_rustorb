@@ -20,7 +20,7 @@ use rustorb_dds::{
 use rustorb_dds_ros2::node::Registration;
 use rustorb_dds_ros2::{Graph, RosParticipant, TypeHash, TypeLibrary, UserData};
 
-use crate::events::{EventEntity, EventKind, Events, ReaderEvents, WriterEvents};
+use crate::events::{EventEntity, EventKind, Events, ReaderEvents, TopicEvents, WriterEvents};
 use crate::services::{ClientEntity, ServiceEntity};
 use crate::types::{Error, MessageType};
 
@@ -114,6 +114,8 @@ pub struct Context {
     graph: Guard,
     /// The DDS types made, by ROS name.
     types: Mutex<HashMap<String, rustorb_dds_ros2::MessageType>>,
+    /// For the incompatible type events.
+    topics: TopicEvents,
 }
 
 /// The security documents of the enclave directory `root`, or the name
@@ -188,6 +190,7 @@ impl Context {
             subscriber,
             graph,
             types: Mutex::new(HashMap::new()),
+            topics: TopicEvents::default(),
         }))
     }
 
@@ -278,6 +281,7 @@ impl PublisherEntity {
             .participant()
             .create_raw_topic(dds_topic, dds.dynamic_type())?;
         let events = Events::new();
+        ctx.topics.watch(&topic, &events, true);
         let writer = ctx.publisher.create_datawriter_with_listener(
             &topic,
             DataWriterQos {
@@ -426,6 +430,7 @@ impl SubscriptionEntity {
             .create_raw_topic(dds_topic, dds.dynamic_type())?;
         let listener = Arc::new(Mutex::new(Listener::default()));
         let events = Events::new();
+        ctx.topics.watch(&topic, &events, false);
         let reader = ctx.subscriber.create_datareader_with_listener(
             &topic,
             DataReaderQos {

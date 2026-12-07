@@ -1,6 +1,6 @@
 //! Events: what happens to a publisher or a subscription besides its
 //! messages (a deadline missed, liveliness lost or changed, a QoS that
-//! does not fit, a match, messages lost).
+//! does not fit, a match, messages lost, another type on its topic).
 //!
 //! Each is a communication status of the DDS writer or reader. A
 //! listener, set when the publisher or the subscription is made, is given
@@ -9,13 +9,15 @@
 //! change until the event is taken. What changed "since the last time the
 //! status was read" is counted from the last take.
 
+use std::collections::HashMap;
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use rustorb_dds::{
     DataReader, DataReaderListener, DataWriter, DataWriterListener, DeadlineMissedStatus,
-    GuardCondition, IncompatibleQosStatus, LivelinessChangedStatus, LivelinessLostStatus,
-    MatchedStatus, RawSample, SampleLostStatus,
+    GuardCondition, IncompatibleQosStatus, InconsistentTopicStatus, LivelinessChangedStatus,
+    LivelinessLostStatus, MatchedStatus, RawSample, SampleLostStatus, StatusMask, Topic,
+    TopicListener,
 };
 
 use crate::entities::{Listener, NewMessageCallback};
@@ -42,9 +44,14 @@ pub enum EventKind {
     OfferedQosIncompatible = 7,
     /// Of a publisher: a subscription was matched or no longer is.
     PublicationMatched = 8,
+    /// Of a subscription: a publisher or a subscription of another
+    /// context has its topic with another type.
+    SubscriptionIncompatibleType = 9,
+    /// Of a publisher: the same.
+    PublisherIncompatibleType = 10,
 }
 
-const KINDS: usize = 9;
+const KINDS: usize = 11;
 
 impl EventKind {
     /// The kind numbered `n`.
@@ -60,6 +67,8 @@ impl EventKind {
             OfferedDeadlineMissed,
             OfferedQosIncompatible,
             PublicationMatched,
+            SubscriptionIncompatibleType,
+            PublisherIncompatibleType,
         ]
         .get(n as usize)
         .copied()
@@ -68,7 +77,15 @@ impl EventKind {
     /// Whether it is an event of a publisher (or else of a
     /// subscription).
     pub fn of_publisher(self) -> bool {
-        self as u32 >= EventKind::LivelinessLost as u32
+        use EventKind::*;
+        matches!(
+            self,
+            LivelinessLost
+                | OfferedDeadlineMissed
+                | OfferedQosIncompatible
+                | PublicationMatched
+                | PublisherIncompatibleType
+        )
     }
 }
 
@@ -145,6 +162,55 @@ impl Events {
             s.total_count = u64::from(q.total_count);
             s.last_policy_id = q.last_policy_id.map_or(0, |p| p.0);
         });
+    }
+}
+
+/// The publishers and subscriptions of a context by their DDS topic,
+/// for the incompatible type events: DDS tells of a topic that another
+/// participant has with another type (INCONSISTENT_TOPIC), not of a
+/// writer or a reader.
+#[derive(Clone, Default)]
+pub(crate) struct TopicEvents(Arc<Mutex<TopicMap>>);
+
+type TopicMap = HashMap<String, Vec<(Weak<Events>, EventKind)>>;
+
+impl TopicEvents {
+    /// Counts `events`, of a publisher or else of a subscription, among
+    /// those of `topic`.
+    pub(crate) fn watch(&self, topic: &Topic<RawSample>, events: &Arc<Events>, publisher: bool) {
+        let kind = if publisher {
+            EventKind::PublisherIncompatibleType
+        } else {
+            EventKind::SubscriptionIncompatibleType
+        };
+        let mut map = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        map.retain(|_, of| {
+            of.retain(|(e, _)| e.strong_count() > 0);
+            !of.is_empty()
+        });
+        map.entry(topic.name().to_owned())
+            .or_default()
+            .push((Arc::downgrade(events), kind));
+        // One listener per topic name in the participant: set again, it
+        // is the same.
+        topic.set_listener(self.clone(), StatusMask::INCONSISTENT_TOPIC);
+    }
+}
+
+impl TopicListener for TopicEvents {
+    fn on_inconsistent_topic(&self, topic_name: &str, _: InconsistentTopicStatus) {
+        let of: Vec<(Arc<Events>, EventKind)> = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(topic_name)
+            .into_iter()
+            .flatten()
+            .filter_map(|(e, kind)| Some((e.upgrade()?, *kind)))
+            .collect();
+        for (events, kind) in of {
+            events.changed(kind, |s| s.total_count += 1);
+        }
     }
 }
 
