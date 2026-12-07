@@ -135,7 +135,10 @@ rmw_init(const rmw_init_options_t * options, rmw_context_t * context)
   }
   auto impl = new (std::nothrow) rmw_context_impl_s();
   if (impl) {
-    impl->core = rrmw_context_new(static_cast<uint32_t>(domain_id), options->enclave);
+    impl->core = rrmw_context_new(
+      static_cast<uint32_t>(domain_id), options->enclave,
+      options->security_options.security_root_path,
+      options->security_options.enforce_security == RMW_SECURITY_ENFORCEMENT_ENFORCE);
   }
   if (!impl || !impl->core) {
     ret = impl ? RMW_RET_ERROR : RMW_RET_BAD_ALLOC;

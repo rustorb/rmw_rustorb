@@ -1,9 +1,11 @@
 // A talker and a listener with rclcpp, for the tests that run them with
 // one rmw implementation or another (test/pubsub.sh):
 //
-//   pubsub talk <count>     publishes <count> strings on /chatter, once
-//                           a listener is there
-//   pubsub listen <count>   takes <count> strings, and checks them
+//   pubsub talk <count> [seconds]    publishes <count> strings on
+//                                    /chatter, once a listener is there
+//                                    (waited for 30 s, or <seconds>)
+//   pubsub listen <count> [seconds]  takes <count> strings, and checks
+//                                    them (waited for 60 s, or <seconds>)
 //
 // The nodes have no services (parameters, type description): rmw_rustorb
 // has none yet.
@@ -35,14 +37,14 @@ std::string text(size_t i)
   return "Hello World: " + std::to_string(i);
 }
 
-int talk(size_t count)
+int talk(size_t count, std::chrono::seconds wait)
 {
   auto node = std::make_shared<rclcpp::Node>("talker", options());
   auto publisher = node->create_publisher<std_msgs::msg::String>("chatter", 10);
-  auto end = std::chrono::steady_clock::now() + 30s;
+  auto end = std::chrono::steady_clock::now() + wait;
   while (publisher->get_subscription_count() == 0) {
     if (std::chrono::steady_clock::now() > end) {
-      std::fprintf(stderr, "talker: no listener in 30 s\n");
+      std::fprintf(stderr, "talker: no listener in %ld s\n", static_cast<long>(wait.count()));
       return 1;
     }
     std::this_thread::sleep_for(20ms);
@@ -61,7 +63,7 @@ int talk(size_t count)
   return 0;
 }
 
-int listen(size_t count)
+int listen(size_t count, std::chrono::seconds wait)
 {
   auto node = std::make_shared<rclcpp::Node>("listener", options());
   size_t taken = 0;
@@ -78,7 +80,7 @@ int listen(size_t count)
     });
   rclcpp::executors::SingleThreadedExecutor executor;
   executor.add_node(node);
-  auto end = std::chrono::steady_clock::now() + 60s;
+  auto end = std::chrono::steady_clock::now() + wait;
   while (rclcpp::ok() && taken < count && std::chrono::steady_clock::now() < end) {
     executor.spin_once(100ms);
   }
@@ -96,17 +98,18 @@ int main(int argc, char ** argv)
 {
   rclcpp::init(argc, argv);
   int result = 2;
-  if (argc == 3) {
+  if (argc == 3 || argc == 4) {
     size_t count = std::strtoul(argv[2], nullptr, 10);
     std::string what = argv[1];
+    std::chrono::seconds wait(argc == 4 ? std::strtol(argv[3], nullptr, 10) : 0);
     if (what == "talk") {
-      result = talk(count);
+      result = talk(count, argc == 4 ? wait : 30s);
     } else if (what == "listen") {
-      result = listen(count);
+      result = listen(count, argc == 4 ? wait : 60s);
     }
   }
   if (result == 2) {
-    std::fprintf(stderr, "usage: pubsub talk|listen <count>\n");
+    std::fprintf(stderr, "usage: pubsub talk|listen <count> [seconds]\n");
   }
   rclcpp::shutdown();
   return result;

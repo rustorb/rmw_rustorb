@@ -144,8 +144,13 @@ typedef struct rrmw_message_info
   uint8_t publisher_gid[16];
 } rrmw_message_info;
 
-/// A participant in a DDS domain, of an enclave (NULL: "/").
-const rrmw_context * rrmw_context_new(uint32_t domain_id, const char * enclave);
+/// A participant in a DDS domain, of an enclave (NULL: "/"). With DDS
+/// Security from the files of the directory security_root (those of an
+/// SROS 2 keystore) unless it is NULL or empty; when a file is missing,
+/// without security, or NULL when enforce_security is set.
+const rrmw_context * rrmw_context_new(
+  uint32_t domain_id, const char * enclave, const char * security_root,
+  bool enforce_security);
 void rrmw_context_free(const rrmw_context * context);
 /// The guard condition triggered when the graph may have changed. It
 /// lives as long as the context.
@@ -173,6 +178,18 @@ rrmw_subscription * rrmw_subscription_new(
   const rrmw_node * node, const rrmw_type * type, const char * dds_topic,
   const rrmw_qos * qos, bool ignore_local_publications);
 void rrmw_subscription_free(rrmw_subscription * subscription);
+/// Gives the subscription a content filter, or none (expression NULL or
+/// empty). False with rrmw_last_error set, and the filter as it was.
+bool rrmw_subscription_set_filter(
+  const rrmw_subscription * subscription, const char * expression,
+  const char * const * parameters, size_t count);
+/// 1: the content filter was shown to visit (strings that live for the
+/// call); 0: there is none; -1: an error.
+int32_t rrmw_subscription_filter(
+  const rrmw_subscription * subscription,
+  void (* visit)(
+    void * context, const char * expression, const char * const * parameters, size_t count),
+  void * context);
 /// 1: a message was taken (info, when not NULL, is filled); 0: there is
 /// none; -1: an error.
 int32_t rrmw_take(

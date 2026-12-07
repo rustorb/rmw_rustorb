@@ -11,6 +11,7 @@ use std::ffi::c_void;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use rustorb_dds::SecurityConfig;
 use rustorb_dds::{
     DataReader, DataReaderQos, DataWriter, DataWriterQos, DurabilityKind, GuardCondition,
     GuidPrefix, History, Liveliness, LivelinessKind, ParticipantConfig, Publisher, RawSample,
@@ -115,11 +116,65 @@ pub struct Context {
     types: Mutex<HashMap<String, rustorb_dds_ros2::MessageType>>,
 }
 
+/// The security documents of the enclave directory `root`, or the name
+/// of the first that is missing.
+fn security_of(root: &std::path::Path) -> std::result::Result<SecurityConfig, &'static str> {
+    let uri = |name: &'static str| {
+        let path = root.join(name);
+        if path.is_file() {
+            Ok(format!("file:{}", path.display()))
+        } else {
+            Err(name)
+        }
+    };
+    Ok(SecurityConfig {
+        identity_ca: uri("identity_ca.cert.pem")?,
+        identity_certificate: uri("cert.pem")?,
+        private_key: uri("key.pem")?,
+        permissions_ca: uri("permissions_ca.cert.pem")?,
+        governance: uri("governance.p7s")?,
+        permissions: uri("permissions.p7s")?,
+        password: None,
+        crl: uri("crl.pem").ok(),
+        ocsp: None,
+        logging: None,
+    })
+}
+
 impl Context {
     /// A participant in DDS domain `domain_id`, of `enclave` (`/` when
     /// empty).
     pub fn new(domain_id: u32, enclave: &str) -> Result<Arc<Context>> {
+        Context::with_security(domain_id, enclave, None, false)
+    }
+
+    /// As [`Context::new`], with DDS Security from the directory of the
+    /// enclave `security_root` when given: the files of an SROS 2
+    /// keystore (`identity_ca.cert.pem`, `cert.pem`, `key.pem`,
+    /// `permissions_ca.cert.pem`, `governance.p7s`, `permissions.p7s`,
+    /// and `crl.pem` when there is one). When one is missing, the
+    /// participant is made without security, or not at all when
+    /// `enforce` is set.
+    pub fn with_security(
+        domain_id: u32,
+        enclave: &str,
+        security_root: Option<&std::path::Path>,
+        enforce: bool,
+    ) -> Result<Arc<Context>> {
         let mut config = ParticipantConfig::new(domain_id);
+        if let Some(root) = security_root {
+            match security_of(root) {
+                Ok(security) => config.security = Some(security),
+                Err(missing) if enforce => {
+                    return Err(Error(format!(
+                        "security is enforced, and {} is not in the enclave {}",
+                        missing,
+                        root.display()
+                    )));
+                }
+                Err(_) => {}
+            }
+        }
         let mut user_data = UserData::new();
         user_data.set("enclave", if enclave.is_empty() { "/" } else { enclave });
         config.user_data = user_data.to_bytes();
@@ -407,6 +462,18 @@ impl SubscriptionEntity {
             events,
             _registration: registration,
         })
+    }
+
+    /// Gives the subscription a content filter (an expression of DDS
+    /// 1.4, Annex B, and what stands for its `%n`), another one, or
+    /// none: from then on it takes only the messages that pass.
+    pub fn set_content_filter(&self, filter: Option<(&str, &[String])>) -> Result<()> {
+        Ok(self.reader.set_content_filter(filter)?)
+    }
+
+    /// The expression and the parameters of its content filter, if any.
+    pub fn content_filter(&self) -> Result<Option<(String, Vec<String>)>> {
+        Ok(self.reader.content_filter()?)
     }
 
     /// Its event of `kind`. `None` when `kind` is of publishers.

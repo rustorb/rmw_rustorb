@@ -135,6 +135,23 @@ if(BUILD_TESTING)
     )
   endforeach()
 
+  # SROS 2: the talker and the listener each with an enclave of a
+  # keystore, security enforced, in the same pairings; where sros2 is
+  # installed.
+  foreach(pair "rmw_rustorb;rmw_rustorb" "rmw_rustorb;rmw_fastrtps_cpp"
+    "rmw_fastrtps_cpp;rmw_rustorb")
+    list(GET pair 0 talker)
+    list(GET pair 1 listener)
+    math(EXPR domain "${domain} + 1")
+    ament_add_test(security_${talker}_to_${listener}
+      COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/test/security.sh"
+        "$<TARGET_FILE:pubsub>" ${talker} ${listener} ${domain}
+      GENERATE_RESULT_FOR_RETURN_CODE_ZERO
+      APPEND_LIBRARY_DIRS "$<TARGET_FILE_DIR:${PROJECT_NAME}>"
+      TIMEOUT 180
+    )
+  endforeach()
+
   # rosbag2 records the talker and plays to the listener, with
   # rmw_rustorb, where it is installed.
   math(EXPR domain "${domain} + 1")

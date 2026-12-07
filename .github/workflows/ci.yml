@@ -42,13 +42,14 @@ jobs:
         with:
           path: src/rmw_rustorb
       # test_msgs: the messages of the tests; rosbag2: a test records and
-      # plays with it. rmw_fastrtps_cpp, which the tests compare with when
+      # plays with it; sros2: the tests of security make their keystore
+      # with it. rmw_fastrtps_cpp, which the tests compare with when
       # it is there, is in the image.
-      - name: Install curl, test_msgs and rosbag2
+      - name: Install curl, test_msgs, rosbag2 and sros2
         run: |
           apt-get update -qq
           apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs \
-            ros-${{ matrix.distro }}-rosbag2
+            ros-${{ matrix.distro }}-rosbag2 ros-${{ matrix.distro }}-sros2
       - uses: dtolnay/rust-toolchain@stable
       - name: colcon build
         shell: bash

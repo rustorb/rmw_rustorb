@@ -14,14 +14,15 @@ and the progress are in
 
 | | |
 | --- | --- |
-| Init, contexts, nodes | yes (security options, discovery range and static peers are not applied yet) |
+| Init, contexts, nodes | yes (discovery range and static peers are not applied yet) |
+| Security (SROS 2) | yes: DDS Security with the files of the enclave of an SROS 2 keystore, with `ROS_SECURITY_ENABLE`, `ROS_SECURITY_KEYSTORE` and `ROS_SECURITY_STRATEGY` as with the other rmw implementations, and with them (tested with rmw_fastrtps_cpp) |
 | Publishers, subscriptions | yes: messages and serialized messages, QoS (reliability, durability, history, deadline, lifespan, liveliness) |
 | Wait sets, guard conditions | yes; the callback for new messages too |
 | Serialization (`rmw_serialize`, `rmw_deserialize`) | yes |
 | Graph | yes: the nodes with their enclaves, the names and types of topics and services (of one node too), how many publishers, subscriptions, servers and clients, who publishes and subscribes to a topic and who serves and calls a service (Lyrical) with the QoS (the history only of this context's own endpoints: DDS discovery does not tell it), the graph guard condition |
 | Services, clients | yes: requests and responses with their sequence numbers and timestamps, `rmw_service_server_is_available`, the callbacks for new requests and responses; and so parameters and actions |
 | Events | yes: deadline missed, liveliness lost and changed, incompatible QoS, matched, message lost, with their callbacks. No: the incompatible type events (DDS matches by the name of the type, and rclcpp on Lyrical says once per endpoint that it cannot add that handler) |
-| Content filters | no: every message is given, and rcl is told |
+| Content filters | yes: given with the subscription, or set, changed and removed later; an expression as of a DDS content filtered topic, which the subscription applies to what it receives |
 | Loaned messages, network flow endpoints, dynamic messages | no |
 
 ## Layout
