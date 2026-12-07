@@ -185,6 +185,8 @@ pub struct MessageType {
     ops: StringOps,
     members: Vec<Member>,
     hash: Option<(u8, [u8; 32])>,
+    /// Whether a message in memory is its CDR ([`Self::plain`]).
+    plain: bool,
 }
 
 // The pointers kept are to functions and to nothing else.
@@ -307,7 +309,7 @@ impl MessageType {
                 resize: m.resize,
             });
         }
-        Ok(Arc::new(MessageType {
+        let mut ty = MessageType {
             package: package.to_string(),
             interface: interface.to_string(),
             name,
@@ -316,7 +318,68 @@ impl MessageType {
             ops,
             members,
             hash: (d.hash_version != 0).then_some((d.hash_version, d.hash)),
-        }))
+            plain: false,
+        };
+        let (mut end, mut steps) = (0, 0);
+        // The payload is padded to 4: a size that needs none.
+        ty.plain = ty.size_of > 0
+            && ty.size_of.is_multiple_of(4)
+            && ty.laid_out_as_cdr(0, &mut end, &mut steps)
+            && end == ty.size_of;
+        Ok(Arc::new(ty))
+    }
+
+    /// Whether the members of a message at `base` in memory are where
+    /// plain CDR has them, the CDR so far ending at `end` (both counted
+    /// from the start of the outermost message): each of a fixed size,
+    /// in order, with the padding of CDR and no other.
+    fn laid_out_as_cdr(&self, base: usize, end: &mut usize, steps: &mut usize) -> bool {
+        // Arrays of messages are walked element by element: not without
+        // end.
+        const MAX_STEPS: usize = 4096;
+        for m in &self.members {
+            let count = match m.container {
+                container::SINGLE => 1,
+                container::ARRAY => m.array_size,
+                _ => return false,
+            };
+            let at = base + m.offset;
+            if let Some(nested) = &m.nested {
+                for i in 0..count {
+                    *steps += 1;
+                    if *steps > MAX_STEPS
+                        || !nested.laid_out_as_cdr(at + i * m.element_size, end, steps)
+                    {
+                        return false;
+                    }
+                }
+                continue;
+            }
+            // A wide character is not sent as it is in memory, and
+            // strings are not of a fixed size.
+            let size = match m.kind {
+                kind::WCHAR => return false,
+                k => match primitive_size(k) {
+                    Some(s) => s,
+                    None => return false,
+                },
+            };
+            let aligned = end.next_multiple_of(size);
+            if at != aligned {
+                return false;
+            }
+            *end = aligned + size * count;
+        }
+        true
+    }
+
+    /// Whether a message in memory is its CDR in the byte order of the
+    /// host: only members of a fixed size (numbers, arrays of them, and
+    /// messages of such), each where CDR has it, and nothing after the
+    /// last. Such a message can be loaned: built and read in the memory
+    /// that is sent.
+    pub fn plain(&self) -> bool {
+        self.plain
     }
 
     /// The name as ROS 2 writes it: `std_msgs/msg/String`.
@@ -920,6 +983,97 @@ pub(crate) mod tests {
         ];
         change(&mut members);
         f(&type_desc(c"Outer", size_of::<Outer>(), &members))
+    }
+
+    /// A message of a fixed size whose memory is its CDR.
+    #[repr(C)]
+    #[derive(Debug, Default, Clone, Copy, PartialEq)]
+    pub(crate) struct Fixed {
+        pub(crate) a: u8,
+        pub(crate) b: u32,
+        pub(crate) d: f64,
+        pub(crate) arr: [u16; 4],
+        pub(crate) inners: [(u8, u32); 2],
+    }
+
+    /// The type of `Fixed`, with `tail` more members after the last: a
+    /// `u8` that the size does not hold.
+    fn fixed_desc<R>(odd: bool, f: impl FnOnce(&TypeDesc) -> R) -> R {
+        let inner_members = [
+            member(c"a", kind::UINT8, offset_of!(Inner, a)),
+            member(c"b", kind::UINT32, offset_of!(Inner, b)),
+        ];
+        let inner = type_desc(c"Inner", size_of::<Inner>(), &inner_members);
+        let members = [
+            member(c"a", kind::UINT8, offset_of!(Fixed, a)),
+            member(c"b", kind::UINT32, offset_of!(Fixed, b)),
+            // Put where CDR does not have it.
+            member(c"d", kind::DOUBLE, offset_of!(Fixed, d) + usize::from(odd)),
+            MemberDesc {
+                container: container::ARRAY,
+                array_size: 4,
+                ..member(c"arr", kind::UINT16, offset_of!(Fixed, arr))
+            },
+            MemberDesc {
+                container: container::ARRAY,
+                array_size: 2,
+                nested: &inner,
+                ..member(c"inners", kind::MESSAGE, offset_of!(Fixed, inners))
+            },
+        ];
+        f(&type_desc(c"Fixed", size_of::<Fixed>(), &members))
+    }
+
+    pub(crate) fn fixed_type() -> Arc<MessageType> {
+        fixed_desc(false, |d| unsafe { MessageType::from_desc(d) }).unwrap()
+    }
+
+    #[test]
+    fn plain_is_a_fixed_size_laid_out_as_cdr() {
+        let fixed = fixed_type();
+        assert!(fixed.plain());
+        // Its memory is its CDR.
+        let message = Fixed {
+            a: 1,
+            b: 2,
+            d: 3.5,
+            arr: [4, 5, 6, 7],
+            inners: [(8, 9), (10, 11)],
+        };
+        let bytes = unsafe { fixed.serialize((&raw const message).cast()) }.unwrap();
+        let mut memory = [0u8; size_of::<Fixed>()];
+        // The padding of the message is not set: member by member.
+        let at = (&raw const message).cast::<u8>();
+        for (offset, len) in [
+            (0, 1),
+            (4, 4),
+            (8, 8),
+            (16, 8),
+            (24, 1),
+            (28, 4),
+            (32, 1),
+            (36, 4),
+        ] {
+            unsafe {
+                std::ptr::copy_nonoverlapping(at.add(offset), memory[offset..].as_mut_ptr(), len)
+            };
+        }
+        assert_eq!(bytes[4..], memory);
+
+        // Not with strings and sequences, nor with a member elsewhere, nor
+        // with padding after the last member.
+        assert!(!outer_type().plain());
+        assert!(
+            !fixed_desc(true, |d| unsafe { MessageType::from_desc(d) })
+                .unwrap()
+                .plain()
+        );
+        let members = [member(c"b", kind::UINT32, 0), member(c"a", kind::UINT8, 4)];
+        let padded = type_desc(c"Padded", 8, &members);
+        assert!(!unsafe { MessageType::from_desc(&padded) }.unwrap().plain());
+        let members = [member(c"w", kind::WCHAR, 0), member(c"x", kind::UINT16, 2)];
+        let wide = type_desc(c"Wide", 4, &members);
+        assert!(!unsafe { MessageType::from_desc(&wide) }.unwrap().plain());
     }
 
     pub(crate) fn outer_type() -> Arc<MessageType> {

@@ -23,7 +23,8 @@ and the progress are in
 | Services, clients | yes: requests and responses with their sequence numbers and timestamps, `rmw_service_server_is_available`, the callbacks for new requests and responses; and so parameters and actions |
 | Events | yes: deadline missed, liveliness lost and changed, incompatible QoS, matched, message lost, incompatible type (told to every publisher and subscription of the topic in the context, when another context has the topic with another type), with their callbacks |
 | Content filters | yes: given with the subscription, or set, changed and removed later; an expression as of a DDS content filtered topic, which the subscription applies to what it receives |
-| Loaned messages, network flow endpoints, dynamic messages | no |
+| Loaned messages | yes, for the types of a fixed size whose message in memory is its CDR (numbers, arrays of them, messages of such; `can_loan_messages` tells): a publisher lends a message in shared memory, where the subscriptions of rmw_rustorb on the host read it in place, with no serialization and no copy; to others, and without shared memory or with security, it is sent as any message |
+| Network flow endpoints, dynamic messages, allocations | no |
 
 ## Layout
 

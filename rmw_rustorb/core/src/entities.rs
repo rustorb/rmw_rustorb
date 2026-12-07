@@ -14,8 +14,9 @@ use std::time::{Duration, Instant};
 use rustorb_dds::SecurityConfig;
 use rustorb_dds::{
     DataReader, DataReaderQos, DataWriter, DataWriterQos, DurabilityKind, GuardCondition,
-    GuidPrefix, History, Liveliness, LivelinessKind, ParticipantConfig, Publisher, RawSample,
-    ReadCondition, Reliability, StateFilter, StatusMask, Subscriber, Time, WaitSet,
+    GuidPrefix, History, Liveliness, LivelinessKind, ParticipantConfig, Publisher, RawReadLoan,
+    RawSample, RawWriteLoan, ReadCondition, Reliability, StateFilter, StatusMask, Subscriber, Time,
+    WaitSet,
 };
 use rustorb_dds_ros2::node::Registration;
 use rustorb_dds_ros2::{Graph, RosParticipant, TypeHash, TypeLibrary, UserData};
@@ -25,6 +26,11 @@ use crate::services::{ClientEntity, ServiceEntity};
 use crate::types::{Error, MessageType};
 
 type Result<T> = std::result::Result<T, Error>;
+
+/// Locks, whatever a thread that panicked left.
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 impl From<rustorb_dds::Error> for Error {
     fn from(e: rustorb_dds::Error) -> Self {
@@ -262,8 +268,15 @@ pub struct PublisherEntity {
     writer: DataWriter<RawSample>,
     ty: Arc<MessageType>,
     events: Arc<Events>,
+    /// The messages lent and not yet published or returned, by the
+    /// address of the message.
+    loans: Mutex<HashMap<usize, RawWriteLoan>>,
     _registration: Registration,
 }
+
+/// The encapsulation header of the messages lent: plain CDR in the byte
+/// order of the host, no padding.
+const LOAN_HEADER: [u8; 4] = [0, cfg!(target_endian = "little") as u8, 0, 0];
 
 impl PublisherEntity {
     /// A publisher of `ty` on DDS topic `dds_topic`, counted as an
@@ -311,6 +324,7 @@ impl PublisherEntity {
             writer,
             ty,
             events,
+            loans: Mutex::default(),
             _registration: registration,
         })
     }
@@ -334,6 +348,48 @@ impl PublisherEntity {
     /// header).
     pub fn publish_serialized(&self, payload: &[u8]) -> Result<()> {
         Ok(self.writer.write(&RawSample(payload.to_vec()))?)
+    }
+
+    /// Whether it lends messages: when one in memory is its CDR
+    /// ([`MessageType::plain`]).
+    pub fn can_loan(&self) -> bool {
+        self.ty.plain()
+    }
+
+    /// Lends a message to fill and then publish with
+    /// [`Self::publish_loaned`], or give back with
+    /// [`Self::return_loan`]: in the shared memory that the
+    /// subscriptions of this host read, when the writer has such, else
+    /// on the heap. It holds zeros or an earlier message.
+    pub fn borrow(&self) -> Result<*mut c_void> {
+        if !self.can_loan() {
+            return Err(Error(format!(
+                "messages of {} are not loaned",
+                self.ty.ros_name()
+            )));
+        }
+        let mut loan = self.writer.loan_raw(4 + self.ty.size_of())?;
+        loan[..4].copy_from_slice(&LOAN_HEADER);
+        let message = loan[4..].as_mut_ptr();
+        lock(&self.loans).insert(message as usize, loan);
+        Ok(message.cast())
+    }
+
+    /// Takes back a message lent by [`Self::borrow`], unpublished.
+    pub fn return_loan(&self, message: *mut c_void) -> Result<()> {
+        match lock(&self.loans).remove(&(message as usize)) {
+            Some(_) => Ok(()),
+            None => Err(Error("not a message lent by this publisher".into())),
+        }
+    }
+
+    /// Publishes a message lent by [`Self::borrow`], which ends the
+    /// loan.
+    pub fn publish_loaned(&self, message: *mut c_void) -> Result<()> {
+        let Some(loan) = lock(&self.loans).remove(&(message as usize)) else {
+            return Err(Error("not a message lent by this publisher".into()));
+        };
+        Ok(self.writer.write_raw_loaned(loan)?)
     }
 
     /// How many subscriptions it is matched with.
@@ -409,7 +465,18 @@ pub struct SubscriptionEntity {
     ignore: Option<GuidPrefix>,
     listener: Arc<Mutex<Listener>>,
     events: Arc<Events>,
+    /// The messages lent and not yet returned, by the address of the
+    /// message.
+    loans: Mutex<HashMap<usize, TakenLoan>>,
     _registration: Registration,
+}
+
+/// What holds a message lent by a subscription.
+enum TakenLoan {
+    /// The payload, in the shared memory of its publisher.
+    Shared(#[allow(dead_code)] RawReadLoan),
+    /// A message of the subscription's own (aligned to 8).
+    Owned(#[allow(dead_code)] Vec<u64>),
 }
 
 impl SubscriptionEntity {
@@ -465,6 +532,7 @@ impl SubscriptionEntity {
             ignore: ignore_local_publications.then(|| ctx.prefix()),
             listener,
             events,
+            loans: Mutex::default(),
             _registration: registration,
         })
     }
@@ -486,6 +554,15 @@ impl SubscriptionEntity {
         (!kind.of_publisher()).then(|| EventEntity::new(&self.events, kind))
     }
 
+    fn info_of(info: &rustorb_dds::SampleInfo) -> MessageInfo {
+        MessageInfo {
+            source_timestamp: info.source_timestamp.map_or(0, nanoseconds),
+            received_timestamp: nanoseconds(Time::now()),
+            sequence_number: info.sequence_number.0 as u64,
+            publisher_gid: info.writer.to_bytes(),
+        }
+    }
+
     /// Takes the next message, as its payload.
     pub fn take_serialized(&self) -> Option<(Vec<u8>, MessageInfo)> {
         loop {
@@ -498,13 +575,67 @@ impl SubscriptionEntity {
             let Some(RawSample(payload)) = sample.data else {
                 continue;
             };
-            let info = MessageInfo {
-                source_timestamp: sample.info.source_timestamp.map_or(0, nanoseconds),
-                received_timestamp: nanoseconds(Time::now()),
-                sequence_number: sample.info.sequence_number.0 as u64,
-                publisher_gid: sample.info.writer.to_bytes(),
+            return Some((payload, Self::info_of(&sample.info)));
+        }
+    }
+
+    /// Whether it lends messages: when one in memory is its CDR
+    /// ([`MessageType::plain`]).
+    pub fn can_loan(&self) -> bool {
+        self.ty.plain()
+    }
+
+    /// Takes the next message and lends it, until
+    /// [`Self::return_loan`]: where it is in the shared memory of its
+    /// publisher (a message that was lent to it, or a large one) it is
+    /// read there, without a copy; otherwise it is a message of the
+    /// subscription's own. `None` when there is none. The message is
+    /// only to be read.
+    pub fn take_loaned(&self) -> Result<Option<(*mut c_void, MessageInfo)>> {
+        if !self.can_loan() {
+            return Err(Error(format!(
+                "messages of {} are not loaned",
+                self.ty.ros_name()
+            )));
+        }
+        loop {
+            let Some(sample) = self.reader.take_raw_loaned_max(1).pop() else {
+                return Ok(None);
             };
-            return Some((payload, info));
+            if self.ignore == Some(sample.info.writer.prefix) {
+                continue;
+            }
+            let Some(payload) = sample.data else {
+                continue;
+            };
+            let info = Self::info_of(&sample.info);
+            // In place only what a publisher of this kind wrote from a
+            // message: any other payload is read as CDR, which checks it.
+            let (message, held) = if payload.is_shared()
+                && payload.len() == 4 + self.ty.size_of()
+                && payload[..4] == LOAN_HEADER
+            {
+                (
+                    payload[4..].as_ptr() as *mut c_void,
+                    TakenLoan::Shared(payload),
+                )
+            } else {
+                let mut own = vec![0u64; self.ty.size_of().div_ceil(8)];
+                let message = own.as_mut_ptr() as *mut c_void;
+                // SAFETY: a plain message is valid as zeros.
+                unsafe { self.ty.deserialize(&payload, message) }?;
+                (message, TakenLoan::Owned(own))
+            };
+            lock(&self.loans).insert(message as usize, held);
+            return Ok(Some((message, info)));
+        }
+    }
+
+    /// Ends the loan of a message that [`Self::take_loaned`] lent.
+    pub fn return_loan(&self, message: *mut c_void) -> Result<()> {
+        match lock(&self.loans).remove(&(message as usize)) {
+            Some(_) => Ok(()),
+            None => Err(Error("not a message lent by this subscription".into())),
         }
     }
 
@@ -705,7 +836,7 @@ impl WaitSetEntity {
 mod tests {
     use super::*;
     use crate::events::EventStatus;
-    use crate::types::tests::{Outer, outer_type, sample};
+    use crate::types::tests::{Fixed, Outer, fixed_type, outer_type, sample};
 
     const QOS: Qos = Qos {
         reliable: true,
@@ -728,6 +859,77 @@ mod tests {
         while !f() {
             assert!(Instant::now() < end, "{what}: not in 20 s");
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn lends_messages_of_a_fixed_size() {
+        let a = Context::new(domain(6), "").unwrap();
+        let b = Context::new(domain(6), "").unwrap();
+        let talker = Node::new(&a, "talker", "/").unwrap();
+        let listener = Node::new(&b, "listener", "/").unwrap();
+        // Not a type with strings.
+        let other = PublisherEntity::new(&talker, outer_type(), "rt/outer", &QOS).unwrap();
+        assert!(!other.can_loan());
+        assert!(other.borrow().is_err());
+
+        let ty = fixed_type();
+        let publisher = PublisherEntity::new(&talker, ty.clone(), "rt/fixed", &QOS).unwrap();
+        let near = SubscriptionEntity::new(&talker, ty.clone(), "rt/fixed", &QOS, false).unwrap();
+        let far = SubscriptionEntity::new(&listener, ty.clone(), "rt/fixed", &QOS, false).unwrap();
+        assert!(publisher.can_loan() && near.can_loan() && far.can_loan());
+        until("matched", || publisher.matched() == 2 && far.matched() == 1);
+
+        let message = |n| Fixed {
+            a: n,
+            b: 2,
+            d: 3.5,
+            arr: [4, 5, 6, 7],
+            inners: [(8, 9), (10, 11)],
+        };
+        // Given back, and then not known.
+        let lent = publisher.borrow().unwrap();
+        assert_eq!(lent as usize % 8, 0);
+        publisher.return_loan(lent).unwrap();
+        assert!(publisher.return_loan(lent).is_err());
+        assert!(publisher.publish_loaned(lent).is_err());
+        // Lent, and written as any other.
+        let lent = publisher.borrow().unwrap();
+        unsafe { lent.cast::<Fixed>().write(message(1)) };
+        publisher.publish_loaned(lent).unwrap();
+        assert!(publisher.publish_loaned(lent).is_err());
+        let written = message(2);
+        unsafe { publisher.publish((&raw const written).cast()) }.unwrap();
+
+        for subscription in [&near, &far] {
+            let mut held = Vec::new();
+            for n in 1..=2 {
+                let mut taken = None;
+                until("a message", || {
+                    taken = subscription.take_loaned().unwrap();
+                    taken.is_some()
+                });
+                let (at, info) = taken.unwrap();
+                assert_eq!(at as usize % 8, 0);
+                assert_eq!(unsafe { at.cast::<Fixed>().read() }, message(n));
+                assert_eq!(info.publisher_gid, publisher.gid());
+                assert_eq!(info.sequence_number, u64::from(n));
+                // The one lent is read where its publisher wrote it;
+                // the other is a message of the subscription's own.
+                let shared = matches!(
+                    lock(&subscription.loans).get(&(at as usize)),
+                    Some(TakenLoan::Shared(_))
+                );
+                assert_eq!(shared, n == 1, "message {n}");
+                held.push(at);
+            }
+            assert!(subscription.take_loaned().unwrap().is_none());
+            // Held until given back.
+            assert_eq!(unsafe { held[0].cast::<Fixed>().read() }, message(1));
+            for at in held {
+                subscription.return_loan(at).unwrap();
+                assert!(subscription.return_loan(at).is_err());
+            }
         }
     }
 

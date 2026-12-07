@@ -573,7 +573,7 @@ checksum = "073477d128bee3de276cfaf801082b0dd70c86cb3a6743df5fbe96608213c907"
 [[package]]
 name = "rustorb-dds"
 version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#6707b822a44b8bbd3d9744496751b737f389d46c"
+source = "git+https://github.com/rustorb/rustorb-dds?branch=main#5f7d2dc82a3597f576c6bc93aa47fe260fa06d86"
 dependencies = [
  "rustorb-cdr",
  "rustorb-dds-security",
@@ -594,7 +594,7 @@ dependencies = [
 [[package]]
 name = "rustorb-dds-ros2"
 version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#6707b822a44b8bbd3d9744496751b737f389d46c"
+source = "git+https://github.com/rustorb/rustorb-dds?branch=main#5f7d2dc82a3597f576c6bc93aa47fe260fa06d86"
 dependencies = [
  "rustorb-dds",
  "rustorb-xtypes",
@@ -604,7 +604,7 @@ dependencies = [
 [[package]]
 name = "rustorb-dds-security"
 version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#6707b822a44b8bbd3d9744496751b737f389d46c"
+source = "git+https://github.com/rustorb/rustorb-dds?branch=main#5f7d2dc82a3597f576c6bc93aa47fe260fa06d86"
 dependencies = [
  "aes",
  "base64ct",
@@ -631,7 +631,7 @@ dependencies = [
 [[package]]
 name = "rustorb-rtps"
 version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#6707b822a44b8bbd3d9744496751b737f389d46c"
+source = "git+https://github.com/rustorb/rustorb-dds?branch=main#5f7d2dc82a3597f576c6bc93aa47fe260fa06d86"
 dependencies = [
  "libc",
  "memmap2",
@@ -653,7 +653,7 @@ dependencies = [
 [[package]]
 name = "rustorb-xtypes"
 version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#6707b822a44b8bbd3d9744496751b737f389d46c"
+source = "git+https://github.com/rustorb/rustorb-dds?branch=main#5f7d2dc82a3597f576c6bc93aa47fe260fa06d86"
 dependencies = [
  "rustorb-cdr",
  "rustorb-typesupport",

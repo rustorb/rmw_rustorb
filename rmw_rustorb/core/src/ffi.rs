@@ -320,6 +320,60 @@ pub unsafe extern "C" fn rrmw_publish_serialized(
     done(unsafe { &*publisher }.publish_serialized(payload))
 }
 
+/// Whether a publisher lends messages.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_can_loan(publisher: *const PublisherEntity) -> bool {
+    unsafe { &*publisher }.can_loan()
+}
+
+/// Lends a message of a publisher, to fill. Null when it cannot.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_borrow(publisher: *const PublisherEntity) -> *mut c_void {
+    match unsafe { &*publisher }.borrow() {
+        Ok(m) => m,
+        Err(e) => {
+            set_error(e);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Takes back a message that [`rrmw_publisher_borrow`] lent. False when
+/// it is not one.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publisher_return_loan(
+    publisher: *const PublisherEntity,
+    message: *mut c_void,
+) -> bool {
+    done(unsafe { &*publisher }.return_loan(message))
+}
+
+/// Publishes a message that [`rrmw_publisher_borrow`] lent, which ends
+/// the loan.
+///
+/// # Safety
+///
+/// `publisher` must be a publisher.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_publish_loaned(
+    publisher: *const PublisherEntity,
+    message: *mut c_void,
+) -> bool {
+    done(unsafe { &*publisher }.publish_loaned(message))
+}
+
 /// How many subscriptions a publisher is matched with.
 ///
 /// # Safety
@@ -529,6 +583,61 @@ pub unsafe extern "C" fn rrmw_take_serialized(
         unsafe { *info = i };
     }
     1
+}
+
+/// Whether a subscription lends messages.
+///
+/// # Safety
+///
+/// `subscription` must be a subscription.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_can_loan(
+    subscription: *const SubscriptionEntity,
+) -> bool {
+    unsafe { &*subscription }.can_loan()
+}
+
+/// Takes the next message and lends it at `message`, to read, until
+/// [`rrmw_subscription_return_loan`]. Returns as [`rrmw_take`].
+///
+/// # Safety
+///
+/// `subscription` must be a subscription, `message` valid, `info` null
+/// or valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_take_loaned(
+    subscription: *const SubscriptionEntity,
+    message: *mut *mut c_void,
+    info: *mut MessageInfo,
+) -> i32 {
+    match unsafe { &*subscription }.take_loaned() {
+        Ok(Some((m, i))) => {
+            unsafe { *message = m };
+            if !info.is_null() {
+                unsafe { *info = i };
+            }
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
+}
+
+/// Ends the loan of a message that [`rrmw_take_loaned`] lent. False when
+/// it is not one.
+///
+/// # Safety
+///
+/// `subscription` must be a subscription.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_return_loan(
+    subscription: *const SubscriptionEntity,
+    message: *mut c_void,
+) -> bool {
+    done(unsafe { &*subscription }.return_loan(message))
 }
 
 /// How many publishers a subscription is matched with.
