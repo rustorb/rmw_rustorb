@@ -161,17 +161,23 @@ unsafe fn shared(ty: *const MessageType) -> Arc<MessageType> {
 }
 
 /// A context: a participant in DDS domain `domain_id`, of `enclave`
-/// (null or empty: `/`). Null when it cannot be made.
+/// (null or empty: `/`), with DDS Security from the directory
+/// `security_root` unless it is null or empty (see
+/// [`Context::with_security`]). Null when it cannot be made.
 ///
 /// # Safety
 ///
-/// `enclave` must be null or a C string.
+/// `enclave` and `security_root` must be null or C strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rrmw_context_new(
     domain_id: u32,
     enclave: *const c_char,
+    security_root: *const c_char,
+    enforce_security: bool,
 ) -> *const Context {
-    match Context::new(domain_id, &unsafe { text(enclave) }) {
+    let root = unsafe { text(security_root) };
+    let root = (!root.is_empty()).then(|| std::path::Path::new(&*root));
+    match Context::with_security(domain_id, &unsafe { text(enclave) }, root, enforce_security) {
         Ok(c) => Arc::into_raw(c),
         Err(e) => {
             set_error(e);
@@ -394,6 +400,77 @@ pub unsafe extern "C" fn rrmw_subscription_new(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn rrmw_subscription_free(subscription: *mut SubscriptionEntity) {
     unsafe { unbox(subscription) }
+}
+
+/// Gives a subscription a content filter, or none when `expression` is
+/// null or empty. False with the reason kept, and the filter as it was.
+///
+/// # Safety
+///
+/// `subscription` must be live, `expression` null or a C string, and
+/// `parameters` point to `count` C strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_set_filter(
+    subscription: *const SubscriptionEntity,
+    expression: *const c_char,
+    parameters: *const *const c_char,
+    count: usize,
+) -> bool {
+    let expression = unsafe { text(expression) };
+    let parameters: Vec<String> = (0..count)
+        .map(|i| unsafe { text(*parameters.add(i)) }.into_owned())
+        .collect();
+    let filter = (!expression.is_empty()).then_some((&*expression, &parameters[..]));
+    match unsafe { &*subscription }.set_content_filter(filter) {
+        Ok(()) => true,
+        Err(e) => {
+            set_error(e);
+            false
+        }
+    }
+}
+
+/// Shows the content filter of a subscription to `visit`: its
+/// expression and its `count` parameters, C strings that live for the
+/// call. 1 when it has one, 0 when it has none (`visit` is not called),
+/// -1 for an error.
+///
+/// # Safety
+///
+/// `subscription` must be live and `visit` callable with `context`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rrmw_subscription_filter(
+    subscription: *const SubscriptionEntity,
+    visit: unsafe extern "C" fn(
+        context: *mut c_void,
+        expression: *const c_char,
+        parameters: *const *const c_char,
+        count: usize,
+    ),
+    context: *mut c_void,
+) -> i32 {
+    let c = |s: String| std::ffi::CString::new(s).unwrap_or_default();
+    match unsafe { &*subscription }.content_filter() {
+        Ok(Some((expression, parameters))) => {
+            let expression = c(expression);
+            let parameters: Vec<_> = parameters.into_iter().map(c).collect();
+            let pointers: Vec<_> = parameters.iter().map(|p| p.as_ptr()).collect();
+            unsafe {
+                visit(
+                    context,
+                    expression.as_ptr(),
+                    pointers.as_ptr(),
+                    pointers.len(),
+                )
+            };
+            1
+        }
+        Ok(None) => 0,
+        Err(e) => {
+            set_error(e);
+            -1
+        }
+    }
 }
 
 /// Takes the next message into the message at `message`. 1 when one was

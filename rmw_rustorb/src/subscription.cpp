@@ -146,15 +146,32 @@ rmw_create_subscription(
     }
     return nullptr;
   }
+  // The content filter asked for with the subscription, before anything
+  // else is done with it.
+  const rmw_subscription_content_filter_options_t * filter =
+    subscription_options->content_filter_options;
+  bool filtered = filter && filter->filter_expression && filter->filter_expression[0];
+  if (filtered && !rrmw_subscription_set_filter(
+      data->core, filter->filter_expression, filter->expression_parameters.data,
+      filter->expression_parameters.size))
+  {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    rrmw_subscription_free(data->core);
+    delete data;
+    rmw_free(name_copy);
+    rmw_subscription_free(subscription);
+    return nullptr;
+  }
   data->qos = actual;
   subscription->implementation_identifier = rrmw_identifier();
   subscription->data = data;
   subscription->topic_name = name_copy;
   subscription->options = *subscription_options;
+  // Not kept: it is the caller's, and the filter is asked of the
+  // subscription (rmw_subscription_get_content_filter).
+  subscription->options.content_filter_options = nullptr;
   subscription->can_loan_messages = false;
-  // Content filters are not done here: the messages are all given, and
-  // rcl is told so.
-  subscription->is_cft_enabled = false;
+  subscription->is_cft_enabled = filtered;
   return subscription;
 }
 
@@ -291,26 +308,73 @@ rmw_subscription_set_on_new_message_callback(
   return RMW_RET_OK;
 }
 
-// Not done: content filters, loaned messages, allocations.
+// The content filter: an expression as of a DDS content filtered topic
+// on the fields of the message, which the subscription applies to what
+// it receives. It can be set, changed and removed at any time.
 
 rmw_ret_t
 rmw_subscription_set_content_filter(
-  rmw_subscription_t * /*subscription*/,
-  const rmw_subscription_content_filter_options_t * /*options*/)
+  rmw_subscription_t * subscription,
+  const rmw_subscription_content_filter_options_t * options)
 {
-  RMW_SET_ERROR_MSG("rmw_subscription_set_content_filter is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(subscription, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RRMW_CHECK_NULL(options, RMW_RET_INVALID_ARGUMENT);
+  bool filtered = options->filter_expression && options->filter_expression[0];
+  if (!rrmw_subscription_set_filter(
+      data_of(subscription)->core, options->filter_expression,
+      options->expression_parameters.data, options->expression_parameters.size))
+  {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  subscription->is_cft_enabled = filtered;
+  return RMW_RET_OK;
 }
+
+namespace
+{
+struct FilterCopy
+{
+  rcutils_allocator_t * allocator;
+  rmw_subscription_content_filter_options_t * options;
+  rmw_ret_t ret;
+};
+
+void copy_filter(
+  void * context, const char * expression, const char * const * parameters, size_t count)
+{
+  auto copy = static_cast<FilterCopy *>(context);
+  *copy->options = rmw_get_zero_initialized_content_filter_options();
+  copy->ret = rmw_subscription_content_filter_options_init(
+    expression, count, const_cast<const char **>(parameters), copy->allocator, copy->options);
+}
+}  // namespace
 
 rmw_ret_t
 rmw_subscription_get_content_filter(
-  const rmw_subscription_t * /*subscription*/,
-  rcutils_allocator_t * /*allocator*/,
-  rmw_subscription_content_filter_options_t * /*options*/)
+  const rmw_subscription_t * subscription,
+  rcutils_allocator_t * allocator,
+  rmw_subscription_content_filter_options_t * options)
 {
-  RMW_SET_ERROR_MSG("rmw_subscription_get_content_filter is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(subscription, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RRMW_CHECK_NULL(allocator, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(options, RMW_RET_INVALID_ARGUMENT);
+  FilterCopy copy{allocator, options, RMW_RET_OK};
+  switch (rrmw_subscription_filter(data_of(subscription)->core, copy_filter, &copy)) {
+    case 1:
+      return copy.ret;
+    case 0:
+      RMW_SET_ERROR_MSG("the subscription has no content filter");
+      return RMW_RET_ERROR;
+    default:
+      RMW_SET_ERROR_MSG(rrmw_last_error());
+      return RMW_RET_ERROR;
+  }
 }
+
+// Not done: loaned messages, allocations.
 
 rmw_ret_t
 rmw_take_loaned_message(

@@ -803,3 +803,98 @@ TEST_F(Rmw, events) {
     EXPECT_EQ(event->data, nullptr);
   }
 }
+
+// A content filter given with the subscription, changed, and removed:
+// only the messages that pass are taken.
+TEST_F(Rmw, content_filter) {
+  rcutils_allocator_t allocator = rcutils_get_default_allocator();
+  rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
+  rmw_publisher_t * publisher = rmw_create_publisher(
+    node, strings(), "/ns/filtered", &rmw_qos_profile_default, &publisher_options);
+  ASSERT_NE(publisher, nullptr) << rmw_get_error_string().str;
+
+  rmw_subscription_content_filter_options_t filter =
+    rmw_get_zero_initialized_content_filter_options();
+  const char * yes[] = {"'yes'"};
+  ASSERT_EQ(
+    rmw_subscription_content_filter_options_init(
+      "string_value = %0", 1, yes, &allocator, &filter), RMW_RET_OK);
+  rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
+  subscription_options.content_filter_options = &filter;
+  rmw_subscription_t * subscription = rmw_create_subscription(
+    node, strings(), "/ns/filtered", &rmw_qos_profile_default, &subscription_options);
+  ASSERT_NE(subscription, nullptr) << rmw_get_error_string().str;
+  EXPECT_TRUE(subscription->is_cft_enabled);
+
+  size_t matched = 0;
+  for (int i = 0; i < 1000 && matched == 0; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(rmw_publisher_count_matched_subscriptions(publisher, &matched), RMW_RET_OK);
+  }
+  ASSERT_EQ(matched, 1u);
+
+  auto publish = [&](const char * text) {
+      test_msgs::msg::Strings message;
+      message.string_value = text;
+      ASSERT_EQ(rmw_publish(publisher, &message, nullptr), RMW_RET_OK) <<
+        rmw_get_error_string().str;
+    };
+  // The next message taken, or "" when none comes in 10 s.
+  auto take = [&]() {
+      test_msgs::msg::Strings message;
+      bool taken = false;
+      for (int i = 0; i < 1000 && !taken; ++i) {
+        EXPECT_EQ(rmw_take(subscription, &message, &taken, nullptr), RMW_RET_OK);
+        if (!taken) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      }
+      return taken ? std::string(message.string_value) : std::string();
+    };
+
+  publish("no");
+  publish("yes");
+  EXPECT_EQ(take(), "yes");
+
+  rmw_subscription_content_filter_options_t got;
+  ASSERT_EQ(rmw_subscription_get_content_filter(subscription, &allocator, &got), RMW_RET_OK) <<
+    rmw_get_error_string().str;
+  EXPECT_STREQ(got.filter_expression, "string_value = %0");
+  ASSERT_EQ(got.expression_parameters.size, 1u);
+  EXPECT_STREQ(got.expression_parameters.data[0], "'yes'");
+  EXPECT_EQ(rmw_subscription_content_filter_options_fini(&got, &allocator), RMW_RET_OK);
+
+  // An expression that is not one of the type: refused, nothing changes.
+  ASSERT_EQ(
+    rmw_subscription_content_filter_options_set(
+      "no_such_field > 1", 0, nullptr, &allocator, &filter), RMW_RET_OK);
+  EXPECT_EQ(rmw_subscription_set_content_filter(subscription, &filter), RMW_RET_ERROR);
+  rmw_reset_error();
+  EXPECT_TRUE(subscription->is_cft_enabled);
+
+  // Another one.
+  ASSERT_EQ(
+    rmw_subscription_content_filter_options_set(
+      "string_value LIKE 'n%'", 0, nullptr, &allocator, &filter), RMW_RET_OK);
+  ASSERT_EQ(rmw_subscription_set_content_filter(subscription, &filter), RMW_RET_OK) <<
+    rmw_get_error_string().str;
+  publish("yes");
+  publish("no");
+  EXPECT_EQ(take(), "no");
+
+  // None.
+  ASSERT_EQ(
+    rmw_subscription_content_filter_options_set("", 0, nullptr, &allocator, &filter),
+    RMW_RET_OK);
+  ASSERT_EQ(rmw_subscription_set_content_filter(subscription, &filter), RMW_RET_OK) <<
+    rmw_get_error_string().str;
+  EXPECT_FALSE(subscription->is_cft_enabled);
+  EXPECT_NE(rmw_subscription_get_content_filter(subscription, &allocator, &got), RMW_RET_OK);
+  rmw_reset_error();
+  publish("anything");
+  EXPECT_EQ(take(), "anything");
+
+  EXPECT_EQ(rmw_subscription_content_filter_options_fini(&filter, &allocator), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+}
