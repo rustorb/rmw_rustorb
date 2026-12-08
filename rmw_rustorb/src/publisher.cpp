@@ -81,7 +81,7 @@ rmw_create_publisher(
   publisher->data = data;
   publisher->topic_name = name_copy;
   publisher->options = *publisher_options;
-  publisher->can_loan_messages = false;
+  publisher->can_loan_messages = rrmw_publisher_can_loan(data->core);
   return publisher;
 }
 
@@ -211,35 +211,72 @@ rmw_compare_gids_equal(const rmw_gid_t * gid1, const rmw_gid_t * gid2, bool * re
   return RMW_RET_OK;
 }
 
-// Messages are not loaned: can_loan_messages is false.
+// Messages are lent when the type is of a fixed size and a message in
+// memory is its CDR (can_loan_messages): in shared memory where the
+// subscriptions of this host read them in place, else on the heap.
+
+#define RRMW_CHECK_LOANS(entity, can) \
+  if (!can(data_of(entity)->core)) { \
+    RMW_SET_ERROR_MSG("messages of this type are not loaned"); \
+    return RMW_RET_UNSUPPORTED; \
+  }
 
 rmw_ret_t
 rmw_borrow_loaned_message(
-  const rmw_publisher_t * /*publisher*/,
-  const rosidl_message_type_support_t * /*type_support*/,
-  void ** /*ros_message*/)
+  const rmw_publisher_t * publisher,
+  const rosidl_message_type_support_t * type_support,
+  void ** ros_message)
 {
-  RMW_SET_ERROR_MSG("rmw_borrow_loaned_message is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(publisher, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RRMW_CHECK_LOANS(publisher, rrmw_publisher_can_loan);
+  RRMW_CHECK_NULL(type_support, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+  if (*ros_message) {
+    RMW_SET_ERROR_MSG("*ros_message is not null");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  *ros_message = rrmw_publisher_borrow(data_of(publisher)->core);
+  if (!*ros_message) {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  return RMW_RET_OK;
 }
 
 rmw_ret_t
 rmw_return_loaned_message_from_publisher(
-  const rmw_publisher_t * /*publisher*/, void * /*loaned_message*/)
+  const rmw_publisher_t * publisher, void * loaned_message)
 {
-  RMW_SET_ERROR_MSG("rmw_return_loaned_message_from_publisher is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(publisher, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RRMW_CHECK_LOANS(publisher, rrmw_publisher_can_loan);
+  RRMW_CHECK_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (!rrmw_publisher_return_loan(data_of(publisher)->core, loaned_message)) {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  return RMW_RET_OK;
 }
 
 rmw_ret_t
 rmw_publish_loaned_message(
-  const rmw_publisher_t * /*publisher*/,
-  void * /*ros_message*/,
+  const rmw_publisher_t * publisher,
+  void * ros_message,
   rmw_publisher_allocation_t * /*allocation*/)
 {
-  RMW_SET_ERROR_MSG("rmw_publish_loaned_message is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(publisher, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(publisher, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  RRMW_CHECK_LOANS(publisher, rrmw_publisher_can_loan);
+  RRMW_CHECK_NULL(ros_message, RMW_RET_INVALID_ARGUMENT);
+  if (!rrmw_publish_loaned(data_of(publisher)->core, ros_message)) {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  return RMW_RET_OK;
 }
+
+// Not done: allocations.
 
 rmw_ret_t
 rmw_init_publisher_allocation(

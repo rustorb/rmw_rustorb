@@ -965,3 +965,153 @@ TEST_F(Rmw, incompatible_type_events) {
   EXPECT_EQ(rmw_init_options_fini(&other_options), RMW_RET_OK);
   EXPECT_EQ(rmw_destroy_subscription(node, subscription), RMW_RET_OK);
 }
+
+// Loaned messages: a type of a fixed size is built in the memory that is
+// sent, and read there.
+TEST_F(Rmw, loans) {
+  using test_msgs::msg::BasicTypes;
+  const rosidl_message_type_support_t * basic =
+    rosidl_typesupport_cpp::get_message_type_support_handle<BasicTypes>();
+  rmw_publisher_options_t publisher_options = rmw_get_default_publisher_options();
+  rmw_subscription_options_t subscription_options = rmw_get_default_subscription_options();
+
+  // Not a type with strings.
+  rmw_publisher_t * of_strings = rmw_create_publisher(
+    node, strings(), "/ns/not_loaned", &rmw_qos_profile_default, &publisher_options);
+  ASSERT_NE(of_strings, nullptr) << rmw_get_error_string().str;
+  EXPECT_FALSE(of_strings->can_loan_messages);
+  void * message = nullptr;
+  EXPECT_EQ(rmw_borrow_loaned_message(of_strings, strings(), &message), RMW_RET_UNSUPPORTED);
+  rmw_reset_error();
+  EXPECT_EQ(message, nullptr);
+  EXPECT_EQ(rmw_destroy_publisher(node, of_strings), RMW_RET_OK);
+
+  // A subscription of this context and one of another.
+  rmw_init_options_t other_options = rmw_get_zero_initialized_init_options();
+  ASSERT_EQ(rmw_init_options_copy(&options, &other_options), RMW_RET_OK);
+  rmw_context_t other_context = rmw_get_zero_initialized_context();
+  ASSERT_EQ(rmw_init(&other_options, &other_context), RMW_RET_OK) << rmw_get_error_string().str;
+  rmw_node_t * other_node = rmw_create_node(&other_context, "other", "/ns");
+  ASSERT_NE(other_node, nullptr) << rmw_get_error_string().str;
+  rmw_publisher_t * publisher = rmw_create_publisher(
+    node, basic, "/ns/loans", &rmw_qos_profile_default, &publisher_options);
+  ASSERT_NE(publisher, nullptr) << rmw_get_error_string().str;
+  EXPECT_TRUE(publisher->can_loan_messages);
+  rmw_subscription_t * here = rmw_create_subscription(
+    node, basic, "/ns/loans", &rmw_qos_profile_default, &subscription_options);
+  ASSERT_NE(here, nullptr) << rmw_get_error_string().str;
+  rmw_subscription_t * there = rmw_create_subscription(
+    other_node, basic, "/ns/loans", &rmw_qos_profile_default, &subscription_options);
+  ASSERT_NE(there, nullptr) << rmw_get_error_string().str;
+  EXPECT_TRUE(here->can_loan_messages);
+  EXPECT_TRUE(there->can_loan_messages);
+  size_t matched = 0;
+  for (int i = 0; i < 1000 && matched < 2; ++i) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_EQ(rmw_publisher_count_matched_subscriptions(publisher, &matched), RMW_RET_OK);
+  }
+  ASSERT_EQ(matched, 2u);
+
+  // A loan given back.
+  ASSERT_EQ(rmw_borrow_loaned_message(publisher, basic, &message), RMW_RET_OK) <<
+    rmw_get_error_string().str;
+  ASSERT_NE(message, nullptr);
+  EXPECT_EQ(rmw_borrow_loaned_message(publisher, basic, &message), RMW_RET_INVALID_ARGUMENT);
+  rmw_reset_error();
+  EXPECT_EQ(rmw_return_loaned_message_from_publisher(publisher, message), RMW_RET_OK);
+  EXPECT_EQ(rmw_return_loaned_message_from_publisher(publisher, message), RMW_RET_ERROR);
+  rmw_reset_error();
+
+  auto fill = [](BasicTypes & m, int32_t n) {
+      m.bool_value = true;
+      m.byte_value = 2;
+      m.char_value = 3;
+      m.float32_value = 4.5f;
+      m.float64_value = -6.25;
+      m.int8_value = -7;
+      m.uint8_value = 8;
+      m.int16_value = -9;
+      m.uint16_value = 10;
+      m.int32_value = n;
+      m.uint32_value = 12;
+      m.int64_value = -13;
+      m.uint64_value = 0x0102030405060708u;
+    };
+  BasicTypes expected;
+  // A loan published, and after it a message that was not lent.
+  message = nullptr;
+  ASSERT_EQ(rmw_borrow_loaned_message(publisher, basic, &message), RMW_RET_OK);
+  fill(*static_cast<BasicTypes *>(message), 1);
+  ASSERT_EQ(rmw_publish_loaned_message(publisher, message, nullptr), RMW_RET_OK) <<
+    rmw_get_error_string().str;
+  // The loan is over.
+  EXPECT_EQ(rmw_publish_loaned_message(publisher, message, nullptr), RMW_RET_ERROR);
+  rmw_reset_error();
+  fill(expected, 2);
+  ASSERT_EQ(rmw_publish(publisher, &expected, nullptr), RMW_RET_OK);
+  message = nullptr;
+  ASSERT_EQ(rmw_borrow_loaned_message(publisher, basic, &message), RMW_RET_OK);
+  fill(*static_cast<BasicTypes *>(message), 3);
+  ASSERT_EQ(rmw_publish_loaned_message(publisher, message, nullptr), RMW_RET_OK);
+
+  for (rmw_subscription_t * subscription : {here, there}) {
+    // The first two are lent, the third is taken as a copy.
+    void * held[2] = {nullptr, nullptr};
+    for (int32_t n = 1; n <= 2; ++n) {
+      void * & taken_message = held[n - 1];
+      bool taken = false;
+      rmw_message_info_t info = rmw_get_zero_initialized_message_info();
+      for (int i = 0; i < 1000 && !taken; ++i) {
+        ASSERT_EQ(
+          rmw_take_loaned_message_with_info(subscription, &taken_message, &taken, &info, nullptr),
+          RMW_RET_OK) << rmw_get_error_string().str;
+        if (!taken) {
+          EXPECT_EQ(taken_message, nullptr);
+          std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+      }
+      ASSERT_TRUE(taken);
+      ASSERT_NE(taken_message, nullptr);
+      fill(expected, n);
+      EXPECT_EQ(*static_cast<BasicTypes *>(taken_message), expected);
+      EXPECT_GT(info.source_timestamp, 0);
+      // Not into a message already lent.
+      EXPECT_EQ(
+        rmw_take_loaned_message(subscription, &taken_message, &taken, nullptr),
+        RMW_RET_INVALID_ARGUMENT);
+      rmw_reset_error();
+    }
+    BasicTypes copy;
+    bool taken = false;
+    for (int i = 0; i < 1000 && !taken; ++i) {
+      ASSERT_EQ(rmw_take(subscription, &copy, &taken, nullptr), RMW_RET_OK);
+      if (!taken) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+    }
+    ASSERT_TRUE(taken);
+    fill(expected, 3);
+    EXPECT_EQ(copy, expected);
+    // Both loans are held until given back, once.
+    fill(expected, 1);
+    EXPECT_EQ(*static_cast<BasicTypes *>(held[0]), expected);
+    for (void * one : held) {
+      EXPECT_EQ(rmw_return_loaned_message_from_subscription(subscription, one), RMW_RET_OK);
+      EXPECT_EQ(rmw_return_loaned_message_from_subscription(subscription, one), RMW_RET_ERROR);
+      rmw_reset_error();
+    }
+    // Nothing more.
+    void * none = nullptr;
+    EXPECT_EQ(rmw_take_loaned_message(subscription, &none, &taken, nullptr), RMW_RET_OK);
+    EXPECT_FALSE(taken);
+    EXPECT_EQ(none, nullptr);
+  }
+
+  EXPECT_EQ(rmw_destroy_subscription(other_node, there), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_subscription(node, here), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_publisher(node, publisher), RMW_RET_OK);
+  EXPECT_EQ(rmw_destroy_node(other_node), RMW_RET_OK);
+  EXPECT_EQ(rmw_shutdown(&other_context), RMW_RET_OK);
+  EXPECT_EQ(rmw_context_fini(&other_context), RMW_RET_OK);
+  EXPECT_EQ(rmw_init_options_fini(&other_options), RMW_RET_OK);
+}

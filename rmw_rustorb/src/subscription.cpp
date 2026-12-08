@@ -170,7 +170,7 @@ rmw_create_subscription(
   // Not kept: it is the caller's, and the filter is asked of the
   // subscription (rmw_subscription_get_content_filter).
   subscription->options.content_filter_options = nullptr;
-  subscription->can_loan_messages = false;
+  subscription->can_loan_messages = rrmw_subscription_can_loan(data->core);
   subscription->is_cft_enabled = filtered;
   return subscription;
 }
@@ -374,38 +374,90 @@ rmw_subscription_get_content_filter(
   }
 }
 
-// Not done: loaned messages, allocations.
+// Messages are lent when the type is of a fixed size and a message in
+// memory is its CDR (can_loan_messages): a message that is in the shared
+// memory of its publisher is read there, any other is the
+// subscription's own until it is returned.
+
+namespace
+{
+rmw_ret_t take_loaned(
+  const rmw_subscription_t * subscription, void ** loaned_message, bool * taken,
+  rmw_message_info_t * message_info, bool with_info)
+{
+  RRMW_CHECK_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(subscription, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (!rrmw_subscription_can_loan(data_of(subscription)->core)) {
+    RMW_SET_ERROR_MSG("messages of this type are not loaned");
+    return RMW_RET_UNSUPPORTED;
+  }
+  RRMW_CHECK_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (*loaned_message) {
+    RMW_SET_ERROR_MSG("*loaned_message is not null");
+    return RMW_RET_INVALID_ARGUMENT;
+  }
+  RRMW_CHECK_NULL(taken, RMW_RET_INVALID_ARGUMENT);
+  if (with_info) {
+    RRMW_CHECK_NULL(message_info, RMW_RET_INVALID_ARGUMENT);
+  }
+  *taken = false;
+  rrmw_message_info info;
+  switch (rrmw_take_loaned(data_of(subscription)->core, loaned_message, &info)) {
+    case 1:
+      *taken = true;
+      if (message_info) {
+        fill(message_info, info);
+      }
+      return RMW_RET_OK;
+    case 0:
+      return RMW_RET_OK;
+    default:
+      RMW_SET_ERROR_MSG(rrmw_last_error());
+      return RMW_RET_ERROR;
+  }
+}
+}  // namespace
 
 rmw_ret_t
 rmw_take_loaned_message(
-  const rmw_subscription_t * /*subscription*/,
-  void ** /*loaned_message*/,
-  bool * /*taken*/,
+  const rmw_subscription_t * subscription,
+  void ** loaned_message,
+  bool * taken,
   rmw_subscription_allocation_t * /*allocation*/)
 {
-  RMW_SET_ERROR_MSG("rmw_take_loaned_message is not supported");
-  return RMW_RET_UNSUPPORTED;
+  return take_loaned(subscription, loaned_message, taken, nullptr, false);
 }
 
 rmw_ret_t
 rmw_take_loaned_message_with_info(
-  const rmw_subscription_t * /*subscription*/,
-  void ** /*loaned_message*/,
-  bool * /*taken*/,
-  rmw_message_info_t * /*message_info*/,
+  const rmw_subscription_t * subscription,
+  void ** loaned_message,
+  bool * taken,
+  rmw_message_info_t * message_info,
   rmw_subscription_allocation_t * /*allocation*/)
 {
-  RMW_SET_ERROR_MSG("rmw_take_loaned_message_with_info is not supported");
-  return RMW_RET_UNSUPPORTED;
+  return take_loaned(subscription, loaned_message, taken, message_info, true);
 }
 
 rmw_ret_t
 rmw_return_loaned_message_from_subscription(
-  const rmw_subscription_t * /*subscription*/, void * /*loaned_message*/)
+  const rmw_subscription_t * subscription, void * loaned_message)
 {
-  RMW_SET_ERROR_MSG("rmw_return_loaned_message_from_subscription is not supported");
-  return RMW_RET_UNSUPPORTED;
+  RRMW_CHECK_NULL(subscription, RMW_RET_INVALID_ARGUMENT);
+  RRMW_CHECK_OURS(subscription, RMW_RET_INCORRECT_RMW_IMPLEMENTATION);
+  if (!rrmw_subscription_can_loan(data_of(subscription)->core)) {
+    RMW_SET_ERROR_MSG("messages of this type are not loaned");
+    return RMW_RET_UNSUPPORTED;
+  }
+  RRMW_CHECK_NULL(loaned_message, RMW_RET_INVALID_ARGUMENT);
+  if (!rrmw_subscription_return_loan(data_of(subscription)->core, loaned_message)) {
+    RMW_SET_ERROR_MSG(rrmw_last_error());
+    return RMW_RET_ERROR;
+  }
+  return RMW_RET_OK;
 }
+
+// Not done: allocations.
 
 rmw_ret_t
 rmw_init_subscription_allocation(

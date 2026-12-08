@@ -168,6 +168,14 @@ void rrmw_publisher_gid(const rrmw_publisher * publisher, uint8_t * gid);
 bool rrmw_publish(const rrmw_publisher * publisher, const void * message);
 bool rrmw_publish_serialized(
   const rrmw_publisher * publisher, const uint8_t * data, size_t len);
+/// Whether the publisher lends messages (those of a fixed size that are,
+/// in memory, their CDR).
+bool rrmw_publisher_can_loan(const rrmw_publisher * publisher);
+/// A message lent to fill; NULL when it cannot be.
+void * rrmw_publisher_borrow(const rrmw_publisher * publisher);
+/// Both false when the message is not one lent by the publisher.
+bool rrmw_publisher_return_loan(const rrmw_publisher * publisher, void * message);
+bool rrmw_publish_loaned(const rrmw_publisher * publisher, void * message);
 size_t rrmw_publisher_matched(const rrmw_publisher * publisher);
 /// 1: all acknowledged; 0: the time passed first; -1: an error.
 int32_t rrmw_publisher_wait_for_all_acked(
@@ -199,6 +207,13 @@ int32_t rrmw_take_serialized(
   const rrmw_subscription * subscription,
   void * context, uint8_t * (*reserve)(void * context, size_t len),
   rrmw_message_info * info);
+bool rrmw_subscription_can_loan(const rrmw_subscription * subscription);
+/// As rrmw_take, the message lent at *message, to read, until
+/// rrmw_subscription_return_loan.
+int32_t rrmw_take_loaned(
+  const rrmw_subscription * subscription, void ** message, rrmw_message_info * info);
+/// False when the message is not one lent by the subscription.
+bool rrmw_subscription_return_loan(const rrmw_subscription * subscription, void * message);
 size_t rrmw_subscription_matched(const rrmw_subscription * subscription);
 /// Sets, or with NULL removes, the function called from a thread of the
 /// middleware when messages arrive.
