@@ -266,6 +266,19 @@ impl ClientEntity {
 
     /// Moves the responses come from DDS to the queue; whether a
     /// response can be taken.
+    /// Whether a response can be taken, without asking DDS for more
+    /// than whether there is one to move.
+    pub(crate) fn look(&self) -> Result<bool> {
+        if self.condition.trigger_value() {
+            return self.pump();
+        }
+        Ok(!self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty())
+    }
+
     pub(crate) fn pump(&self) -> Result<bool> {
         let replies = self.requester.take_all_replies_with_time()?;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
@@ -376,6 +389,19 @@ impl ServiceEntity {
 
     /// Moves the requests that can be answered from DDS to the queue;
     /// whether a request can be taken.
+    /// Whether a request can be taken, without asking DDS for more
+    /// than whether there is one to move.
+    pub(crate) fn look(&self) -> Result<bool> {
+        if self.condition.trigger_value() || self.holds_requests() {
+            return self.pump();
+        }
+        Ok(!self
+            .queue
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty())
+    }
+
     pub(crate) fn pump(&self) -> Result<bool> {
         let requests = self.replier.take_requests()?;
         let mut queue = self.queue.lock().unwrap_or_else(|e| e.into_inner());
