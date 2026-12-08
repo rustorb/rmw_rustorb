@@ -29,3 +29,5 @@ variables at the top of `run.sh` choose a part of the runs, for example
 At the unlimited rate a RELIABLE publisher with KEEP_LAST does not wait
 for the subscriber, so messages are lost by design: read `received/s`,
 not `sent/s`.
+
+[results.md](results.md) holds a run of all of it on one machine.
