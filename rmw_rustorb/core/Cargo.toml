@@ -1,7 +1,7 @@
 [package]
 name = "rustorb-dds-rmw"
 description = "The core of rmw_rustorb, the ROS 2 middleware interface on rustorb-dds"
-version = "0.0.0"
+version = "0.1.0"
 edition = "2024"
 rust-version = "1.89"
 license = "MIT OR Apache-2.0"
