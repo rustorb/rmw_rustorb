@@ -726,76 +726,87 @@ impl WaitSetEntity {
         events: &mut [Option<&EventEntity>],
         timeout: Option<Duration>,
     ) -> Result<bool> {
-        for e in events.iter().flatten() {
-            self.wait_set.attach_condition(e.condition())?;
-        }
-        for s in subscriptions.iter().flatten() {
-            self.wait_set.attach_condition(&s.condition)?;
-        }
-        for g in guards.iter().flatten() {
-            self.wait_set.attach_condition(&g.0)?;
-        }
-        for s in services.iter().flatten() {
-            self.wait_set.attach_condition(&s.condition)?;
-        }
-        for c in clients.iter().flatten() {
-            self.wait_set.attach_condition(&c.condition)?;
-        }
-        let end = timeout.and_then(|t| Instant::now().checked_add(t));
-        let waited = loop {
-            // What a service or a client can give is what it has taken
-            // from DDS, not what its reader holds.
-            let mut taken = false;
-            let mut held = false;
+        // An executor that is behind waits again and again with a
+        // message there already: then there is nothing to wait for, and
+        // only the rest is to look at.
+        let behind = subscriptions
+            .iter()
+            .flatten()
+            .any(|s| s.condition.trigger_value())
+            || guards.iter().flatten().any(|g| g.0.trigger_value())
+            || events.iter().flatten().any(|e| e.ready());
+        if !behind {
+            for e in events.iter().flatten() {
+                self.wait_set.attach_condition(e.condition())?;
+            }
+            for s in subscriptions.iter().flatten() {
+                self.wait_set.attach_condition(&s.condition)?;
+            }
+            for g in guards.iter().flatten() {
+                self.wait_set.attach_condition(&g.0)?;
+            }
             for s in services.iter().flatten() {
-                taken |= s.pump()?;
-                held |= s.holds_requests();
+                self.wait_set.attach_condition(&s.condition)?;
             }
             for c in clients.iter().flatten() {
-                taken |= c.pump()?;
+                self.wait_set.attach_condition(&c.condition)?;
             }
-            if taken {
-                // Ready already: only see what else is.
-                break self.wait_set.wait(Duration::ZERO);
+            let end = timeout.and_then(|t| Instant::now().checked_add(t));
+            let waited = loop {
+                // What a service or a client can give is what it has taken
+                // from DDS, not what its reader holds.
+                let mut taken = false;
+                let mut held = false;
+                for s in services.iter().flatten() {
+                    taken |= s.pump()?;
+                    held |= s.holds_requests();
+                }
+                for c in clients.iter().flatten() {
+                    taken |= c.pump()?;
+                }
+                if taken {
+                    // Ready already: only see what else is.
+                    break self.wait_set.wait(Duration::ZERO);
+                }
+                let left = end.map_or(Duration::MAX, |e| {
+                    e.saturating_duration_since(Instant::now())
+                });
+                // Nothing tells when a request kept back can be given: look
+                // again after a while.
+                let slice = if held { left.min(HELD_PERIOD) } else { left };
+                let waited = self.wait_set.wait(slice);
+                if matches!(&waited, Err(e) if !matches!(e, rustorb_dds::Error::Timeout)) {
+                    break waited;
+                }
+                let other = subscriptions
+                    .iter()
+                    .flatten()
+                    .any(|s| s.condition.trigger_value())
+                    || guards.iter().flatten().any(|g| g.0.trigger_value())
+                    || events.iter().flatten().any(|e| e.ready());
+                if other || end.is_some_and(|e| Instant::now() >= e) {
+                    break waited;
+                }
+                // Woken for a service or a client, or to look again.
+            };
+            for c in self.wait_set.conditions() {
+                let _ = self.wait_set.detach_condition(c);
             }
-            let left = end.map_or(Duration::MAX, |e| {
-                e.saturating_duration_since(Instant::now())
-            });
-            // Nothing tells when a request kept back can be given: look
-            // again after a while.
-            let slice = if held { left.min(HELD_PERIOD) } else { left };
-            let waited = self.wait_set.wait(slice);
-            if matches!(&waited, Err(e) if !matches!(e, rustorb_dds::Error::Timeout)) {
-                break waited;
+            match waited {
+                Ok(_) | Err(rustorb_dds::Error::Timeout) => {}
+                Err(e) => return Err(e.into()),
             }
-            let other = subscriptions
-                .iter()
-                .flatten()
-                .any(|s| s.condition.trigger_value())
-                || guards.iter().flatten().any(|g| g.0.trigger_value())
-                || events.iter().flatten().any(|e| e.ready());
-            if other || end.is_some_and(|e| Instant::now() >= e) {
-                break waited;
-            }
-            // Woken for a service or a client, or to look again.
-        };
-        for c in self.wait_set.conditions() {
-            let _ = self.wait_set.detach_condition(c);
-        }
-        match waited {
-            Ok(_) | Err(rustorb_dds::Error::Timeout) => {}
-            Err(e) => return Err(e.into()),
         }
         let mut ready = false;
         for s in services.iter_mut() {
-            if s.map(|s| s.pump()).transpose()?.unwrap_or(false) {
+            if s.map(|s| s.look()).transpose()?.unwrap_or(false) {
                 ready = true;
             } else {
                 *s = None;
             }
         }
         for c in clients.iter_mut() {
-            if c.map(|c| c.pump()).transpose()?.unwrap_or(false) {
+            if c.map(|c| c.look()).transpose()?.unwrap_or(false) {
                 ready = true;
             } else {
                 *c = None;
