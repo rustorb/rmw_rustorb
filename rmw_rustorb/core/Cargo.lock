@@ -572,8 +572,9 @@ checksum = "073477d128bee3de276cfaf801082b0dd70c86cb3a6743df5fbe96608213c907"
 
 [[package]]
 name = "rustorb-dds"
-version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#f9bd70b8ee4782f9fc1eaf79df033d97181dcf1d"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "68ec296d7d3c76ade488f4669aff0dc1fe91335808b2fa15b9db2e535ef339ab"
 dependencies = [
  "rustorb-cdr",
  "rustorb-dds-security",
@@ -593,8 +594,9 @@ dependencies = [
 
 [[package]]
 name = "rustorb-dds-ros2"
-version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#f9bd70b8ee4782f9fc1eaf79df033d97181dcf1d"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4c2f6623c97f0892aeb3acb8bef6abe0fdcd5db0a2aee1a8e702bd2b305a40ab"
 dependencies = [
  "rustorb-dds",
  "rustorb-xtypes",
@@ -603,8 +605,9 @@ dependencies = [
 
 [[package]]
 name = "rustorb-dds-security"
-version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#f9bd70b8ee4782f9fc1eaf79df033d97181dcf1d"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "699c3a729058627c5f05f93d2b13e9b70136c7b255bc638abc34413f7d0b6a9b"
 dependencies = [
  "aes",
  "base64ct",
@@ -630,8 +633,9 @@ dependencies = [
 
 [[package]]
 name = "rustorb-rtps"
-version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#f9bd70b8ee4782f9fc1eaf79df033d97181dcf1d"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e0bc96dc9778e5c1ccc8645f5112eb151365e49c58a82a3ffe858eb7fde97d9e"
 dependencies = [
  "libc",
  "memmap2",
@@ -652,8 +656,9 @@ dependencies = [
 
 [[package]]
 name = "rustorb-xtypes"
-version = "0.4.0"
-source = "git+https://github.com/rustorb/rustorb-dds?branch=main#f9bd70b8ee4782f9fc1eaf79df033d97181dcf1d"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7cd8d2faaecbf8a8d82a4bc73663d643f3d17a723c6e7129226405eec1274859"
 dependencies = [
  "rustorb-cdr",
  "rustorb-typesupport",

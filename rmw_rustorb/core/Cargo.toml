@@ -12,11 +12,10 @@ publish = false
 crate-type = ["staticlib", "rlib"]
 
 [dependencies]
-# The released crates once the work of rustorb/rustorb-dds#157 is in a release.
 # security: DDS Security, for SROS 2.
-rustorb-dds = { git = "https://github.com/rustorb/rustorb-dds", branch = "main", features = ["security"] }
+rustorb-dds = { version = "0.5.0", features = ["security"] }
 rustorb-cdr = "0.8.1"
-rustorb-dds-ros2 = { git = "https://github.com/rustorb/rustorb-dds", branch = "main" }
+rustorb-dds-ros2 = "0.5.0"
 
 [profile.release]
 panic = "abort"
