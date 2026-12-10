@@ -51,7 +51,7 @@ ROS 2 Jazzy or Lyrical, and Rust 1.89 or later (`rustup`).
 
 ```sh
 mkdir -p ws/src && cd ws
-git clone https://github.com/rustorb/rmw_rustorb src/rmw_rustorb
+git clone -b 0.1.0 https://github.com/rustorb/rmw_rustorb src/rmw_rustorb
 source /opt/ros/jazzy/setup.bash
 colcon build
 colcon test   # needs test_msgs (ros-jazzy-test-msgs)

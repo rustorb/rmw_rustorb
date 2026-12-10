@@ -2,9 +2,9 @@
 <?xml-model href="http://download.ros.org/schema/package_format3.xsd" schematypens="http://www.w3.org/2001/XMLSchema"?>
 <package format="3">
   <name>rmw_rustorb</name>
-  <version>0.0.0</version>
+  <version>0.1.0</version>
   <description>The ROS 2 middleware interface (rmw) implemented with rustorb-dds, a DDS written in Rust.</description>
-  <maintainer email="sugarsweetrobotics@users.noreply.github.com">rustorb developers</maintainer>
+  <maintainer email="ysuga@sugarsweetrobotics.com">Yuki Suga</maintainer>
   <license>Apache-2.0</license>
   <license>MIT</license>
   <url type="repository">https://github.com/rustorb/rmw_rustorb</url>
