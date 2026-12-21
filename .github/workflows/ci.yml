@@ -50,7 +50,19 @@ jobs:
           apt-get update -qq
           apt-get install -y -qq curl ros-${{ matrix.distro }}-test-msgs \
             ros-${{ matrix.distro }}-rosbag2 ros-${{ matrix.distro }}-sros2
-      - uses: dtolnay/rust-toolchain@stable
+      # Jazzy (Ubuntu 24.04, cargo 1.75) needs a newer Rust from rustup.
+      # Lyrical and Rolling build with the cargo of Ubuntu 26.04, installed
+      # by rosdep from the package.xml, as the ROS build farm does.
+      - if: matrix.distro == 'jazzy'
+        uses: dtolnay/rust-toolchain@stable
+      - name: rosdep install (cargo of the distribution)
+        if: matrix.distro != 'jazzy'
+        shell: bash
+        run: |
+          rosdep update --rosdistro ${{ matrix.distro }}
+          rosdep install -y --from-paths src --ignore-src --rosdistro ${{ matrix.distro }}
+          ! command -v rustup
+          cargo --version
       - name: colcon build
         shell: bash
         run: |

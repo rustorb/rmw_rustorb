@@ -18,14 +18,46 @@ find_package(rosidl_typesupport_introspection_cpp REQUIRED)
 
 # The core, in Rust (core/): a static library built by cargo, whose
 # functions (rrmw_*) the rmw functions call.
+# cargo is the rosdep key `cargo` (the cargo of the distribution, as the
+# ROS build farm installs it) or a cargo of rustup; it must be Rust 1.89 or
+# newer. The crates come from crates.io at build time, at the versions of
+# core/Cargo.lock.
 find_program(CARGO cargo REQUIRED)
+execute_process(COMMAND "${CARGO}" --version
+  OUTPUT_VARIABLE CARGO_VERSION_OUTPUT OUTPUT_STRIP_TRAILING_WHITESPACE)
+if(CARGO_VERSION_OUTPUT MATCHES "^cargo ([0-9]+\\.[0-9]+\\.[0-9]+)")
+  if(CMAKE_MATCH_1 VERSION_LESS "1.89")
+    message(FATAL_ERROR "rmw_rustorb needs Rust 1.89 or newer: ${CARGO} is "
+      "${CMAKE_MATCH_1} (${CARGO_VERSION_OUTPUT})")
+  endif()
+endif()
+# Where cargo keeps the crates it fetched: CARGO_HOME, or ~/.cargo; in the
+# build directory when there is no home that can be written to, as in a
+# package build.
+set(CORE_ENV)
+if(NOT DEFINED ENV{CARGO_HOME})
+  set(home "$ENV{HOME}")
+  set(home_usable FALSE)
+  if(NOT home STREQUAL "" AND IS_DIRECTORY "${home}")
+    set(home_usable TRUE)
+    if(CMAKE_VERSION VERSION_GREATER_EQUAL "3.29")
+      if(NOT IS_WRITABLE "${home}")
+        set(home_usable FALSE)
+      endif()
+    endif()
+  endif()
+  if(NOT home_usable)
+    list(APPEND CORE_ENV "CARGO_HOME=${CMAKE_CURRENT_BINARY_DIR}/cargo-home")
+  endif()
+endif()
 set(CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/core")
 set(CORE_TARGET_DIR "${CMAKE_CURRENT_BINARY_DIR}/cargo")
 set(CORE_LIB "${CORE_TARGET_DIR}/release/librustorb_dds_rmw.a")
 file(GLOB_RECURSE CORE_SOURCES CONFIGURE_DEPENDS "${CORE_DIR}/src/*.rs")
 add_custom_command(
   OUTPUT "${CORE_LIB}"
-  COMMAND "${CARGO}" build --release --locked
+  COMMAND "${CMAKE_COMMAND}" -E env ${CORE_ENV}
+    "${CARGO}" build --release --locked
     --manifest-path "${CORE_DIR}/Cargo.toml"
     --target-dir "${CORE_TARGET_DIR}"
   DEPENDS ${CORE_SOURCES} "${CORE_DIR}/Cargo.toml" "${CORE_DIR}/Cargo.lock"
