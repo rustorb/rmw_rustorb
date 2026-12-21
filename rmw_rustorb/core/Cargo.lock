@@ -585,7 +585,7 @@ dependencies = [
 
 [[package]]
 name = "rustorb-dds-rmw"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rustorb-cdr",
  "rustorb-dds",

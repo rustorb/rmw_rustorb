@@ -2,6 +2,16 @@
 Changelog for package rmw_rustorb
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
+0.1.1 (2026-12-22)
+------------------
+* Ready for a binary release through rosdistro, for Lyrical and Rolling:
+  ``cargo`` is a build tool dependency (the rosdep key ``cargo``, the
+  cargo of Ubuntu 26.04 is Rust 1.93); the crates are fetched from
+  crates.io at build time, at the versions of ``core/Cargo.lock``.
+* CMake stops with a clear message when cargo is older than Rust 1.89,
+  and keeps the fetched crates in the build directory when there is no
+  home directory that can be written to (as in a package build).
+
 0.1.0 (2026-12-08)
 ------------------
 * The first release, for ROS 2 Jazzy and Lyrical, with rustorb-dds 0.5.0.
